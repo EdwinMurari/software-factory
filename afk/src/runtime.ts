@@ -43,7 +43,7 @@ export function createRuntime(config: RuntimeConfig = {}): Runtime {
   if (provider !== "codex" && provider !== "claude")
     throw new Incomplete("Unknown worker provider");
   const model =
-    config.model ?? (provider === "codex" ? "gpt-6-astra" : undefined);
+    config.model ?? (provider === "codex" ? "gpt-6.1-sol" : undefined);
   if (!model?.trim()) throw new Incomplete("Worker model is required");
   const worktrees = new Map<string, Worktree>();
   return {

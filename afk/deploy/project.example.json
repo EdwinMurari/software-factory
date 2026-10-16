@@ -4,7 +4,7 @@
   "checks": [
     { "id": "test", "command": "/absolute/path/to/node", "args": ["--test"] }
   ],
-  "worker": { "provider": "codex", "model": "gpt-6-astra" },
+  "worker": { "provider": "codex", "model": "gpt-6.1-sol" },
   "maxRounds": 6,
   "maxTickets": 12,
   "maxConcurrency": 2,

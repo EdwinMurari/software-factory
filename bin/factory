@@ -21,7 +21,7 @@ log() { echo "$(TZ=Australia/Brisbane date '+%H:%M AEST') [$FEATURE] $*"; }
 die() { echo "factory: $*" >&2; exit 1; }
 
 # ---- ticket files (the source of truth for titles, blockers and status) ----
-ids() { local f; for f in "$ISSUES"/*.md; do f=${f##*/}; echo "${f%%-*}"; done; }
+ids() { local f; for f in "$ISSUES"/*.md; do [ -e "$f" ] || continue; f=${f##*/}; echo "${f%%-*}"; done; }
 file_of() { local f; for f in "$ISSUES/$1"-*.md; do echo "$f"; return; done; }
 rel_file() { local f; f="$(file_of "$1")"; echo "${f#"$MAIN"/}"; }
 status_of() { grep -m1 -E '^\**[Ss]tatus:' "$(file_of "$1")" | sed 's/.*[Ss]tatus:\**[[:space:]]*//; s/[[:space:]]*$//'; }
@@ -43,6 +43,11 @@ ticket_state() {
     '.[$id] = {state: $state, stage: $stage, round: $round, reason: (if $reason == "" then null else $reason end),
       log: (if $log == "" then null else $log end)}' <<<"$cur" | atomic "$EVIDENCE/stage.json"
 }
+# ticket_clear ID: drop that ticket's snapshot entry. A landed ticket's done state lives only in its ticket file.
+ticket_clear() {
+  local cur='{}'; [ -f "$EVIDENCE/stage.json" ] && cur="$(cat "$EVIDENCE/stage.json")"
+  jq --arg id "$1" 'del(.[$id])' <<<"$cur" | atomic "$EVIDENCE/stage.json"
+}
 timeline() { # ID STAGE ROUND OUTCOME: one appended event
   jq -nc --arg t "$(now)" --arg id "$1" --arg stage "$2" --argjson round "${3:-0}" --arg outcome "$4" \
     '{time: $t, ticket: $id, stage: $stage, round: $round, outcome: $outcome}' >>"$EVIDENCE/timeline.jsonl"
@@ -60,8 +65,11 @@ agent() {
   local cli model effort
   IFS=: read -r cli model effort <<<"$1"
   case "$cli" in
-    claude) (cd "$2" && claude -p --model "$model" ${effort:+--effort "$effort"} --dangerously-skip-permissions \
-      >"$3.md" 2>"$3.log") ;;
+    claude) local rc=0
+      (cd "$2" && claude -p --output-format stream-json --verbose --model "$model" ${effort:+--effort "$effort"} \
+        --dangerously-skip-permissions >"$3.log" 2>&1) || rc=$?
+      jq -Rr 'fromjson? | select(.type == "result") | .result // empty' "$3.log" >"$3.md" 2>/dev/null || true
+      return "$rc" ;;
     codex) codex exec --dangerously-bypass-approvals-and-sandbox -m "$model" \
       ${effort:+-c "model_reasoning_effort=\"$effort\""} -C "$2" -o "$3.md" - >"$3.log" 2>&1 ;;
     *) echo "unknown agent CLI in role $1" >"$3.log"; return 1 ;;
@@ -73,6 +81,7 @@ settled() {
   local wt="$WORK/$1" logp="$EVIDENCE/logs/$1-$2-check.log"
   [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$1" "$2" "uncommitted or untracked files in $wt"; return 1; }
   (cd "$wt" && "$VERIFY" check) >"$logp" 2>&1 || { fail "$1" "$2" "check failed" "$logp"; return 1; }
+  [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$1" "$2" "the check left uncommitted or untracked files in $wt" "$logp"; return 1; }
 }
 
 # write_step ID STAGE TASK: a fresh poteto-mode implementer does TASK in the worktree and commits.
@@ -114,11 +123,14 @@ land() {
     || { fail "$id" land "main cannot fast-forward to $br" "$logp-git.log"; return 1; }
   (cd "$MAIN" && "$VERIFY" check) >"$logp-check.log" 2>&1 \
     || { touch "$EVIDENCE/halt"; fail "$id" land "check failed on main" "$logp-check.log"; return 1; }
-  sed -i -E 's/^(\**[Ss]tatus:\**[[:space:]]*).*/\1done/' "$(file_of "$id")"
-  git -C "$MAIN" commit -q -m "Mark ticket $id done" -- "$(rel_file "$id")"
-  git -C "$MAIN" worktree remove --force "$WORK/$id"   # merged and checked; only ignored files remain
-  git -C "$MAIN" branch -q -d "$br"
-  ticket_state "$id" done land 0
+  # From here main already holds the ticket. Any failure halts the set, so nothing lands on a half-finished main.
+  local f; f="$(file_of "$id")"
+  { sed -i -E 's/^(\**[Ss]tatus:\**[[:space:]]*).*/\1done/' "$f" \
+      && git -C "$MAIN" commit -q -m "Mark ticket $id done" -- "$(rel_file "$id")"; } >"$logp-done.log" 2>&1 \
+    || { touch "$EVIDENCE/halt"; fail "$id" land "cannot commit done status" "$logp-done.log"; return 1; }
+  { git -C "$MAIN" worktree remove --force "$WORK/$id" && git -C "$MAIN" branch -q -d "$br"; } >"$logp-clean.log" 2>&1 \
+    || { touch "$EVIDENCE/halt"; fail "$id" land "cannot remove worktree or branch" "$logp-clean.log"; return 1; }
+  ticket_clear "$id"
   stage_end "$id" land
   log "$id landed on main"
 }
@@ -135,13 +147,17 @@ preflight() {
   [ "$(git -C "$MAIN" rev-parse --absolute-git-dir)" = "$(git -C "$MAIN" rev-parse --path-format=absolute --git-common-dir)" ] \
     || die "$MAIN is a worktree: run from the project's main checkout"
   [ "$(git -C "$MAIN" symbolic-ref --short HEAD 2>/dev/null)" = main ] || die "$MAIN: main is not checked out"
-  [ -z "$(git -C "$MAIN" status --porcelain --untracked-files=no)" ] || die "$MAIN: main has uncommitted changes"
-  [ -f "$SPEC" ] && [ -n "$(ids | head -1)" ] || die "$SET has no spec.md or no issues/*.md"
+  [ -z "$(git -C "$MAIN" status --porcelain)" ] || die "$MAIN: main has uncommitted changes"
+  [ -f "$SPEC" ] && compgen -G "$ISSUES/*.md" >/dev/null || die "$SET has no spec.md or no issues/*.md"
   [ -f "$MAIN/.factory.env" ] || die "$MAIN has no .factory.env naming its verify skill (VERIFY_SKILL=<folder>). Run create-verification-skill first"
   VERIFY_SKILL="$(sed -n -E 's/^[[:space:]]*VERIFY_SKILL=["'\'']?([^"'\'']*)["'\'']?[[:space:]]*$/\1/p' "$MAIN/.factory.env" | tail -1)"
   [ -n "$VERIFY_SKILL" ] || die "$MAIN/.factory.env sets no VERIFY_SKILL. Run create-verification-skill first"
-  [ -f "$MAIN/$VERIFY_SKILL/SKILL.md" ] && [ -x "$MAIN/$VERIFY_SKILL/verify.sh" ] \
-    || die "no verify skill at $MAIN/$VERIFY_SKILL (needs SKILL.md and an executable verify.sh). Run create-verification-skill first"
+  case "$VERIFY_SKILL" in   # inside main: make it relative so it resolves in each worktree; elsewhere keep it absolute
+    "$MAIN"/*) VERIFY_SKILL="${VERIFY_SKILL#"$MAIN"/}" ;;
+  esac
+  local skill_dir="$VERIFY_SKILL"; case "$VERIFY_SKILL" in /*) ;; *) skill_dir="$MAIN/$VERIFY_SKILL" ;; esac
+  [ -f "$skill_dir/SKILL.md" ] && [ -x "$skill_dir/verify.sh" ] \
+    || die "no verify skill at $skill_dir (needs SKILL.md and an executable verify.sh). Run create-verification-skill first"
   VERIFY="$VERIFY_SKILL/verify.sh"   # relative, so it resolves inside each worktree
   local role
   for role in $IMPLEMENTER $REVIEWERS $MERGER; do command -v "${role%%:*}" >/dev/null || die "${role%%:*} CLI not found"; done
@@ -164,9 +180,9 @@ cmd_run() {
   local c; for c in $(ids); do if is_ready "$c"; then id=$c; break; fi; done
   STARTED="$(now)"
   run_state running
-  ( while :; do now | atomic "$EVIDENCE/heartbeat"; sleep "$HEARTBEAT_SECS"; done ) &
+  ( exec 8>&-; while :; do now | atomic "$EVIDENCE/heartbeat"; sleep "$HEARTBEAT_SECS"; done ) &
   HEARTBEAT_PID=$!
-  trap 'kill "$HEARTBEAT_PID" 2>/dev/null || true; run_state stopped' EXIT
+  trap 'kill "$HEARTBEAT_PID" 2>/dev/null || true; wait "$HEARTBEAT_PID" 2>/dev/null || true; run_state stopped' EXIT
   [ -n "$id" ] || { log "no ready ticket"; return 0; }
   log "start: $id; implementer $IMPLEMENTER"
   # Any exit that did not record a failure still fails the ticket.

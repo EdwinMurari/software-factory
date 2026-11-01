@@ -14,7 +14,7 @@ case "$p" in
   *"Prove the ticket"*) ;;
   *) echo "unexpected prompt" >&2; exit 1 ;;
 esac
-echo ok
+echo '{"type":"result","result":"ok"}'
 X
 cat >"$T/bin/codex" <<'X'
 #!/usr/bin/env bash
@@ -36,7 +36,7 @@ setup() {
   printf '# 02: u\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/02-u.md
   printf '# 03: v\n\n**Blocked by:** None\n\n**Status:** needs-triage\n' >.scratch/feat/issues/03-v.md
   printf '# verify\n' >.claude/skills/v/SKILL.md
-  printf '#!/usr/bin/env bash\ncase "$1" in check) [ ! -f bad ] ;; test) true ;; esac\n' >.claude/skills/v/verify.sh
+  printf '#!/usr/bin/env bash\ncase "$1" in check) [ -z "${CHECKDIRT:-}" ] || touch late; [ ! -f bad ] ;; test) true ;; esac\n' >.claude/skills/v/verify.sh
   chmod +x .claude/skills/v/verify.sh
   [ "${1:-}" = no-env ] || echo 'VERIFY_SKILL=.claude/skills/v' >.factory.env
   [ "${1:-}" = no-skill ] && rm -r .claude
@@ -61,7 +61,8 @@ check "worktree and branch removed" "[ -z \"\$(git -C $T/proj branch --list 'tic
 check "evidence ignored by git" "[ -d $E ] && git -C $T/proj check-ignore -q $S/factory/run.json"
 check "run stopped" "[ \"\$(jq -r .status $E/run.json)\" = stopped ]"
 check "heartbeat written" "[ -s $E/heartbeat ]"
-check "snapshot says done" "[ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = done ]"
+check "snapshot holds no done entry" "[ \"\$(jq -r '.\"01\" // \"none\"' $E/stage.json)\" = none ]"
+check "claude log has full output, md the final message" "grep -q '\"type\":\"result\"' $E/logs/01-build.log && [ \"\$(cat $E/logs/01-build.md)\" = ok ]"
 check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"verify\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
 check "default role is claude sonnet" "grep -q 'claude.*claude-sonnet-5-5' $T/cli.log"
 
@@ -75,7 +76,15 @@ for FAKE in nocommit dirty badcheck crash; do
   check "$FAKE: fails, ticket not done, main untouched" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \$(git -C $T/proj rev-list --count main) = 1 ]"
   check "$FAKE: snapshot says failed with a reason" "[ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ] && [ -n \"\$(jq -r '.\"01\".reason // empty' $E/stage.json)\" ]"
 done
-echo "== no commits message"; export FAKE=nocommit; setup; run
+unset FAKE
+echo "== check that dirties the worktree"; setup; CHECKDIRT=1 run
+check "late untracked file fails the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
+
+echo "== landing failure is reported"; setup
+printf '#!/bin/sh\ngrep -q "Mark ticket" "$1" && exit 1\nexit 0\n' >.git/hooks/commit-msg; chmod +x .git/hooks/commit-msg; run
+check "rejected status commit fails the run and halts" "[ $rc -ne 0 ] && [ -f $E/halt ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
+
+echo "== no commits message"; export FAKE=nocommit; setup; run; unset FAKE
 check "reason names the missing commits" "jq -r '.\"01\".reason' $E/stage.json | grep -q 'no commits'"
 unset FAKE
 
@@ -86,6 +95,12 @@ setup; echo dirt >>.scratch/feat/spec.md; run; check "dirty main refused" "[ $rc
 setup; git worktree add -q "$T/wt" -b other; (cd "$T/wt" && "${F[@]}" run $S) >"$T/run.log" 2>&1; rc=$?
 check "worktree refused" "[ $rc -ne 0 ] && grep -q worktree $T/run.log"; git -C "$T/proj" worktree remove --force "$T/wt"
 setup; git checkout -q -b side; run; check "main not checked out refused" "[ $rc -ne 0 ] && grep -q 'main is not checked out' $T/run.log"
+setup; echo x >untracked.txt; run; check "untracked file in main refused" "[ $rc -ne 0 ] && grep -q 'uncommitted' $T/run.log"
+setup; rm .scratch/feat/issues/*.md; git add -A; git commit -qm none; run; check "empty ticket set refused" "[ $rc -ne 0 ] && grep -q 'no spec.md or no issues' $T/run.log"
+setup; echo "VERIFY_SKILL=$T/proj/.claude/skills/v" >.factory.env; git add -A; git commit -qm abs; run
+check "absolute verify skill path inside main works" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ]"
+setup; run; (cd "$T/proj" && "${F[@]}" run $S) >"$T/run2.log" 2>&1
+check "lock released right after a run" "! grep -q 'already has a run' $T/run2.log"
 setup; FACTORY_HOST_DIR=$T/nope run; check "wrong host refused" "[ $rc -ne 0 ] && grep -q 'on Berry' $T/run.log"
 check "preflight leaves no evidence" "[ ! -e $E/run.json ]"
 

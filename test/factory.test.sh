@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Tests for bin/factory with fake claude and codex on PATH. Usage: factory.test.sh [FACTORY_SCRIPT]
+set -uo pipefail
+SRC="$(readlink -f "${1:-$(dirname "$0")/../bin/factory}")"
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+mkdir -p "$T/bin" "$T/projects"
+# Fakes act from the prompt on stdin and from the FAKE switch. Both log which CLI ran.
+cat >"$T/bin/claude" <<'X'
+#!/usr/bin/env bash
+p="$(cat)"; echo "claude $*" >>"$FAKE_STATE/cli.log"
+case "${FAKE:-}" in nocommit) echo noop; exit 0 ;; dirty) echo x >stray; exit 0 ;; crash) exit 3 ;; esac
+case "$p" in
+  *"Implement the ticket"*) echo built >built.txt; [ "${FAKE:-}" = badcheck ] && touch bad; git add -A; git commit -qm Build ;;
+  *"Prove the ticket"*) ;;
+  *) echo "unexpected prompt" >&2; exit 1 ;;
+esac
+echo ok
+X
+cat >"$T/bin/codex" <<'X'
+#!/usr/bin/env bash
+echo "codex $*" >>"$FAKE_STATE/cli.log"
+while [ $# -gt 0 ]; do case "$1" in -C) dir=$2; shift ;; -o) out=$2; shift ;; esac; shift; done
+p="$(cat)"
+case "$p" in *"Implement the ticket"*) cd "$dir" && echo built >built.txt && git add -A && git commit -qm Build ;; esac
+echo ok >"$out"
+X
+chmod +x "$T/bin/"*
+
+# setup [no-env|no-skill]: a main checkout with a ticket set and a fake verify skill.
+setup() {
+  rm -rf "$T/proj" "$T/work" "$T/cli.log"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
+  git init -q -b main; git config user.email t@t; git config user.name t
+  mkdir -p .scratch/feat/issues .claude/skills/v
+  echo spec >.scratch/feat/spec.md
+  printf '# 01: t\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/01-t.md
+  printf '# 02: u\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/02-u.md
+  printf '# 03: v\n\n**Blocked by:** None\n\n**Status:** needs-triage\n' >.scratch/feat/issues/03-v.md
+  printf '# verify\n' >.claude/skills/v/SKILL.md
+  printf '#!/usr/bin/env bash\ncase "$1" in check) [ ! -f bad ] ;; test) true ;; esac\n' >.claude/skills/v/verify.sh
+  chmod +x .claude/skills/v/verify.sh
+  [ "${1:-}" = no-env ] || echo 'VERIFY_SKILL=.claude/skills/v' >.factory.env
+  [ "${1:-}" = no-skill ] && rm -r .claude
+  git add -A; git commit -qm init
+}
+st() { grep -m1 Status "$T/proj/.scratch/feat/issues/$1-"*.md | sed 's/.*:\** *//'; }
+export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T/projects" FAKE_STATE="$T" HEARTBEAT_SECS=1
+unset IMPLEMENTER REVIEWERS MERGER
+F=(bash "$SRC"); S=.scratch/feat; E="$T/proj/.scratch/feat/factory"
+ok=1; check() { if eval "$2"; then echo "  ok: $1"; else echo "  FAIL: $1"; ok=0; fi; }
+run() { (cd "$T/proj" && "${F[@]}" run "${1:-$S}") >"$T/run.log" 2>&1; rc=$?; }
+
+echo "== happy path"
+unset FAKE; setup; run
+check "exit 0" "[ $rc -eq 0 ]"
+check "01 done" "[ \"\$(st 01)\" = done ]"
+check "02 left (one ticket per run)" "[ \"\$(st 02)\" = ready-for-agent ]"
+check "03 untouched" "[ \"\$(st 03)\" = needs-triage ]"
+check "main has build and done commits" "git -C $T/proj log --format=%s | grep -q Build && git -C $T/proj log -1 --format=%s | grep -q 'Mark ticket 01 done'"
+check "main clean" "[ -z \"\$(git -C $T/proj status --porcelain)\" ]"
+check "worktree and branch removed" "[ -z \"\$(git -C $T/proj branch --list 'ticket/*')\" ] && [ \$(git -C $T/proj worktree list | wc -l) = 1 ] && [ ! -d $T/work/proj/feat/01 ]"
+check "evidence ignored by git" "[ -d $E ] && git -C $T/proj check-ignore -q $S/factory/run.json"
+check "run stopped" "[ \"\$(jq -r .status $E/run.json)\" = stopped ]"
+check "heartbeat written" "[ -s $E/heartbeat ]"
+check "snapshot says done" "[ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = done ]"
+check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"verify\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
+check "default role is claude sonnet" "grep -q 'claude.*claude-sonnet-5-5' $T/cli.log"
+
+echo "== role override uses codex"
+setup; IMPLEMENTER=codex:gpt-x:low run
+check "codex ran with model and effort" "grep -q 'codex.*-m gpt-x.*model_reasoning_effort=\"low\"' $T/cli.log && [ \"\$(st 01)\" = done ]"
+
+echo "== failures"
+for FAKE in nocommit dirty badcheck crash; do
+  export FAKE; setup; run
+  check "$FAKE: fails, ticket not done, main untouched" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \$(git -C $T/proj rev-list --count main) = 1 ]"
+  check "$FAKE: snapshot says failed with a reason" "[ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ] && [ -n \"\$(jq -r '.\"01\".reason // empty' $E/stage.json)\" ]"
+done
+echo "== no commits message"; export FAKE=nocommit; setup; run
+check "reason names the missing commits" "jq -r '.\"01\".reason' $E/stage.json | grep -q 'no commits'"
+unset FAKE
+
+echo "== preflight"
+setup no-env; run; check "no .factory.env refused" "[ $rc -ne 0 ] && grep -q create-verification-skill $T/run.log"
+setup no-skill; run; check "no verify skill refused" "[ $rc -ne 0 ] && grep -q create-verification-skill $T/run.log"
+setup; echo dirt >>.scratch/feat/spec.md; run; check "dirty main refused" "[ $rc -ne 0 ] && grep -q 'uncommitted' $T/run.log"
+setup; git worktree add -q "$T/wt" -b other; (cd "$T/wt" && "${F[@]}" run $S) >"$T/run.log" 2>&1; rc=$?
+check "worktree refused" "[ $rc -ne 0 ] && grep -q worktree $T/run.log"; git -C "$T/proj" worktree remove --force "$T/wt"
+setup; git checkout -q -b side; run; check "main not checked out refused" "[ $rc -ne 0 ] && grep -q 'main is not checked out' $T/run.log"
+setup; FACTORY_HOST_DIR=$T/nope run; check "wrong host refused" "[ $rc -ne 0 ] && grep -q 'on Berry' $T/run.log"
+check "preflight leaves no evidence" "[ ! -e $E/run.json ]"
+
+[ "$ok" = 1 ] && echo "ALL PASS" || { echo "SOME FAILED"; exit 1; }

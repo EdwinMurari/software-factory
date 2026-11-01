@@ -115,6 +115,11 @@ setup; echo "VERIFY_SKILL=$T/proj/.claude/skills/v" >.factory.env; git add -A; g
 check "absolute verify skill path inside main works" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ]"
 setup; run; (cd "$T/proj" && "${F[@]}" run $S) >"$T/run2.log" 2>&1
 check "lock released right after a run" "! grep -q 'already has a run' $T/run2.log"
+setup; echo '.claude/skills/v' >.gitignore; git rm -rq --cached .claude/skills/v; git add -A; git commit -qm ign; run
+check "verify skill not committed on main refused" "[ $rc -ne 0 ] && grep -q 'not committed' $T/run.log"
+setup; sed -i '2i [ -z "${BGCHECK:-}" ] || { sleep 31 </dev/null >/dev/null 2>\&1 \& echo $! >"$BGPID"; }' .claude/skills/v/verify.sh; git add -A; git commit -qm bg
+export BGPID="$T/bgpid"; BGCHECK=1 run; (cd "$T/proj" && "${F[@]}" run $S) >"$T/run2.log" 2>&1; kill "$(cat "$BGPID" 2>/dev/null)" 2>/dev/null; unset BGCHECK
+check "background process from a check does not hold the run lock" "! grep -q 'already has a run' $T/run2.log"
 setup; FACTORY_HOST_DIR=$T/nope run; check "wrong host refused" "[ $rc -ne 0 ] && grep -q 'on Berry' $T/run.log"
 check "preflight leaves no evidence" "[ ! -e $E/run.json ]"
 

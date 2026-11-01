@@ -67,11 +67,11 @@ agent() {
   case "$cli" in
     claude) local rc=0
       (cd "$2" && claude -p --output-format stream-json --verbose --model "$model" ${effort:+--effort "$effort"} \
-        --dangerously-skip-permissions >"$3.log" 2>&1) || rc=$?
+        --dangerously-skip-permissions >"$3.log" 2>&1 8>&-) || rc=$?
       jq -Rr 'fromjson? | select(.type == "result") | .result // empty' "$3.log" >"$3.md" 2>/dev/null || true
       return "$rc" ;;
     codex) codex exec --dangerously-bypass-approvals-and-sandbox -m "$model" \
-      ${effort:+-c "model_reasoning_effort=\"$effort\""} -C "$2" -o "$3.md" - >"$3.log" 2>&1 ;;
+      ${effort:+-c "model_reasoning_effort=\"$effort\""} -C "$2" -o "$3.md" - >"$3.log" 2>&1 8>&- ;;
     *) echo "unknown agent CLI in role $1" >"$3.log"; return 1 ;;
   esac
 }
@@ -80,7 +80,7 @@ agent() {
 settled() {
   local wt="$WORK/$1" logp="$EVIDENCE/logs/$1-$2-check.log"
   [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$1" "$2" "uncommitted or untracked files in $wt" "$EVIDENCE/logs/$1-$2.log"; return 1; }
-  (cd "$wt" && "$VERIFY" check) >"$logp" 2>&1 || { fail "$1" "$2" "check failed" "$logp"; return 1; }
+  (cd "$wt" && "$VERIFY" check) >"$logp" 2>&1 8>&- || { fail "$1" "$2" "check failed" "$logp"; return 1; }
   [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$1" "$2" "the check left uncommitted or untracked files in $wt" "$logp"; return 1; }
 }
 
@@ -123,7 +123,7 @@ land() {
   stage_start "$id" land
   git -C "$MAIN" merge -q --ff-only "$br" >"$logp-git.log" 2>&1 \
     || { fail "$id" land "main cannot fast-forward to $br" "$logp-git.log"; return 1; }
-  (cd "$MAIN" && "$VERIFY" check) >"$logp-check.log" 2>&1 \
+  (cd "$MAIN" && "$VERIFY" check) >"$logp-check.log" 2>&1 8>&- \
     || { touch "$EVIDENCE/halt"; fail "$id" land "check failed on main" "$logp-check.log"; return 1; }
   [ -z "$(git -C "$MAIN" status --porcelain)" ] \
     || { touch "$EVIDENCE/halt"; fail "$id" land "the check left uncommitted or untracked files on main" "$logp-check.log"; return 1; }
@@ -162,6 +162,11 @@ preflight() {
   local skill_dir="$VERIFY_SKILL"; case "$VERIFY_SKILL" in /*) ;; *) skill_dir="$MAIN/$VERIFY_SKILL" ;; esac
   [ -f "$skill_dir/SKILL.md" ] && [ -x "$skill_dir/verify.sh" ] \
     || die "no verify skill at $skill_dir (needs SKILL.md and an executable verify.sh). Run create-verification-skill first"
+  case "$VERIFY_SKILL" in   # inside main: worktrees only get committed files
+    /*) ;;
+    *) git -C "$MAIN" ls-files --error-unmatch -- "$VERIFY_SKILL/SKILL.md" "$VERIFY_SKILL/verify.sh" >/dev/null 2>&1 \
+         || die "$VERIFY_SKILL is not committed on main, so worktrees would lack it. Commit it first (or point VERIFY_SKILL at an absolute path outside the repo)" ;;
+  esac
   VERIFY="$VERIFY_SKILL/verify.sh"   # relative, so it resolves inside each worktree
   local role
   for role in $IMPLEMENTER $REVIEWERS $MERGER; do command -v "${role%%:*}" >/dev/null || die "${role%%:*} CLI not found"; done

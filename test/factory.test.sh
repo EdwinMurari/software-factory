@@ -8,6 +8,7 @@ mkdir -p "$T/bin" "$T/projects"
 cat >"$T/bin/claude" <<'X'
 #!/usr/bin/env bash
 p="$(cat)"; echo "claude $*" >>"$FAKE_STATE/cli.log"
+[ -z "${SLOW:-}" ] || sleep 3
 case "${FAKE:-}" in nocommit) echo noop; exit 0 ;; dirty) echo x >stray; exit 0 ;; crash) exit 3 ;; esac
 case "$p" in
   *"Implement the ticket"*) echo built >built.txt; [ "${FAKE:-}" = badcheck ] && touch bad; git add -A; git commit -qm Build ;;
@@ -23,6 +24,18 @@ while [ $# -gt 0 ]; do case "$1" in -C) dir=$2; shift ;; -o) out=$2; shift ;; es
 p="$(cat)"
 case "$p" in *"Implement the ticket"*) cd "$dir" && echo built >built.txt && git add -A && git commit -qm Build ;; esac
 echo ok >"$out"
+X
+# mv shim: HBFAIL=always fails every heartbeat write; HBFAIL=later fails every one after the first.
+cat >"$T/bin/mv" <<'X'
+#!/usr/bin/env bash
+for a; do last=$a; done
+if [ "${last##*/}" = heartbeat ]; then
+  case "${HBFAIL:-}" in
+    always) exit 1 ;;
+    later) if [ -e "$FAKE_STATE/hb1" ]; then exit 1; else touch "$FAKE_STATE/hb1"; fi ;;
+  esac
+fi
+exec /usr/bin/env -S PATH=/usr/bin:/bin mv "$@"
 X
 chmod +x "$T/bin/"*
 
@@ -65,6 +78,14 @@ check "snapshot holds no done entry" "[ \"\$(jq -r '.\"01\" // \"none\"' $E/stag
 check "claude log has full output, md the final message" "grep -q '\"type\":\"result\"' $E/logs/01-build.log && [ \"\$(cat $E/logs/01-build.md)\" = ok ]"
 check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"verify\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
 check "default role is claude sonnet" "grep -q 'claude.*claude-sonnet-5-5' $T/cli.log"
+
+echo "== heartbeat failures"
+unset FAKE
+setup; HBFAIL=always run
+check "initial heartbeat failure refuses the run" "[ $rc -ne 0 ] && grep -q 'cannot write the heartbeat' $T/run.log && [ \"\$(st 01)\" = ready-for-agent ]"
+rm -f "$T/hb1"; setup; HBFAIL=later SLOW=1 run
+check "later heartbeat failure fails the run before landing" "[ $rc -ne 0 ] && [ \"\$(st 01)\" != done ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
+rm -f "$T/hb1"
 
 echo "== role override uses codex"
 setup; IMPLEMENTER=codex:gpt-x:low run

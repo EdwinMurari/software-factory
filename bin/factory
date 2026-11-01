@@ -147,9 +147,13 @@ land() {
   log "$id landed on main"
 }
 
+heartbeat_alive() {
+  kill -0 "$HEARTBEAT_PID" 2>/dev/null && return 0
+  fail "$1" heartbeat "the heartbeat writer stopped"; return 1
+}
 ticket_job() {
   local id=$1
-  build "$id" && verify "$id" && land "$id"
+  build "$id" && verify "$id" && heartbeat_alive "$id" && land "$id"
 }
 
 # ---- preflight ----
@@ -203,7 +207,9 @@ cmd_run() {
   local c; for c in $(ids); do if is_ready "$c"; then id=$c; break; fi; done
   STARTED="$(now)"
   run_state running
-  ( exec 8>&-; while :; do now | atomic "$EVIDENCE/heartbeat"; sleep "$HEARTBEAT_SECS"; done ) &
+  now | atomic "$EVIDENCE/heartbeat" || die "cannot write the heartbeat"
+  # The writer exits on its first failed write; heartbeat_alive then fails the run before landing.
+  ( exec 8>&-; while :; do now | atomic "$EVIDENCE/heartbeat" || exit 1; sleep "$HEARTBEAT_SECS"; done ) &
   HEARTBEAT_PID=$!
   trap 'kill "$HEARTBEAT_PID" 2>/dev/null || true; wait "$HEARTBEAT_PID" 2>/dev/null || true; run_state stopped' EXIT
   [ -n "$id" ] || { log "no ready ticket"; return 0; }

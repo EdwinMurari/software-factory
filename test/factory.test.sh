@@ -88,6 +88,16 @@ echo "== landing failure is reported"; setup
 printf '#!/bin/sh\ngit diff --cached --name-only | grep -q "^.scratch/feat/issues/01-" && exit 1\nexit 0\n' >.git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; run
 check "rejected status commit fails the run and halts" "[ $rc -ne 0 ] && [ -f $E/halt ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
 
+echo "== worktree creation fails"; setup; git branch ticket/feat-01; run
+check "failure keeps git's output in a log named by the snapshot" "[ $rc -ne 0 ] && [ -s \"\$(jq -r '.\"01\".log' $E/stage.json)\" ]"
+
+echo "== two ticket sets at once"; setup
+mkdir -p .scratch/other/issues; echo spec >.scratch/other/spec.md
+printf '# 01: o\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/other/issues/01-o.md
+git add -A; git commit -qm other; git branch ticket/feat-01
+run .scratch/other
+check "another set's ticket 01 does not collide" "[ $rc -eq 0 ] && grep -q 'Status:\*\* done' $T/proj/.scratch/other/issues/01-o.md"
+
 echo "== no commits message"; export FAKE=nocommit; setup; run; unset FAKE
 check "reason names the missing commits" "jq -r '.\"01\".reason' $E/stage.json | grep -q 'no commits'"
 unset FAKE

@@ -89,19 +89,21 @@ write_step() {
   local id=$1 logp="$EVIDENCE/logs/$1-$2"
   agent "$IMPLEMENTER" "$WORK/$id" "$logp" <<PROMPT || { fail "$id" "$2" "implementer exited non-zero" "$logp.log"; return 1; }
 Use poteto mode. $3
-The ticket is $(rel_file "$id") and the spec is $SET/spec.md. Work in this worktree, on branch ticket/$id.
+The ticket is $(rel_file "$id") and the spec is $SET/spec.md. Work in this worktree, on branch $(branch_of "$id").
 Run tests on this host with $VERIFY test, and make $VERIFY check pass.
-Commit your work on ticket/$id. Do not merge, push, touch main or other worktrees, or edit the ticket's Status line.
+Commit your work on $(branch_of "$id"). Do not merge, push, touch main or other worktrees, or edit the ticket's Status line.
 PROMPT
   settled "$id" "$2"
 }
 
-commits_ahead() { git -C "$MAIN" rev-list --count "main..ticket/$1"; }
+branch_of() { echo "ticket/$FEATURE-$1"; }   # includes the set name, so two ticket sets never share a branch
+commits_ahead() { git -C "$MAIN" rev-list --count "main..$(branch_of "$1")"; }
 
 build() {
-  local id=$1 wt="$WORK/$1" br="ticket/$1"
+  local id=$1 wt="$WORK/$1" br logp="$EVIDENCE/logs/$1-worktree.log"; br="$(branch_of "$1")"
   stage_start "$id" build
-  git -C "$MAIN" worktree add -q -b "$br" "$wt" main || { fail "$id" build "cannot create worktree $wt on $br"; return 1; }
+  git -C "$MAIN" worktree add -q -b "$br" "$wt" main >"$logp" 2>&1 \
+    || { fail "$id" build "cannot create worktree $wt on $br" "$logp"; return 1; }
   write_step "$id" build "Implement the ticket in full." || return 1
   [ "$(commits_ahead "$id")" -gt 0 ] || { fail "$id" build "no commits on $br" "$EVIDENCE/logs/$id-build.log"; return 1; }
   stage_end "$id" build
@@ -117,7 +119,7 @@ Do not deploy, release or push." || return 1
 }
 
 land() {
-  local id=$1 br="ticket/$1" logp="$EVIDENCE/logs/$1-land"
+  local id=$1 br logp="$EVIDENCE/logs/$1-land"; br="$(branch_of "$1")"
   stage_start "$id" land
   git -C "$MAIN" merge -q --ff-only "$br" >"$logp-git.log" 2>&1 \
     || { fail "$id" land "main cannot fast-forward to $br" "$logp-git.log"; return 1; }

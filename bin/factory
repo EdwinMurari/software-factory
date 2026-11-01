@@ -38,24 +38,32 @@ run_state() { # STATUS: whether this run is running or stopped
 }
 # ticket_state ID STATE STAGE ROUND REASON LOG: rewrite that ticket's entry in the stage snapshot.
 ticket_state() {
-  local cur='{}'; [ -f "$EVIDENCE/stage.json" ] && cur="$(cat "$EVIDENCE/stage.json")"
-  jq --arg id "$1" --arg state "$2" --arg stage "$3" --argjson round "${4:-0}" --arg reason "${5:-}" --arg log "${6:-}" \
+  local cur='{}' out; [ -f "$EVIDENCE/stage.json" ] && cur="$(cat "$EVIDENCE/stage.json")"
+  # Serialise first: a failed jq must not replace the previous snapshot with an empty file.
+  out="$(jq --arg id "$1" --arg state "$2" --arg stage "$3" --argjson round "${4:-0}" --arg reason "${5:-}" --arg log "${6:-}" \
     '.[$id] = {state: $state, stage: $stage, round: $round, reason: (if $reason == "" then null else $reason end),
-      log: (if $log == "" then null else $log end)}' <<<"$cur" | atomic "$EVIDENCE/stage.json"
+      log: (if $log == "" then null else $log end)}' <<<"$cur")" || return 1
+  printf '%s\n' "$out" | atomic "$EVIDENCE/stage.json"
 }
 # ticket_clear ID: drop that ticket's snapshot entry. A landed ticket's done state lives only in its ticket file.
 ticket_clear() {
-  local cur='{}'; [ -f "$EVIDENCE/stage.json" ] && cur="$(cat "$EVIDENCE/stage.json")"
-  jq --arg id "$1" 'del(.[$id])' <<<"$cur" | atomic "$EVIDENCE/stage.json"
+  local cur='{}' out; [ -f "$EVIDENCE/stage.json" ] && cur="$(cat "$EVIDENCE/stage.json")"
+  out="$(jq --arg id "$1" 'del(.[$id])' <<<"$cur")" || return 1
+  printf '%s\n' "$out" | atomic "$EVIDENCE/stage.json"
 }
 timeline() { # ID STAGE ROUND OUTCOME: one appended event
   jq -nc --arg t "$(now)" --arg id "$1" --arg stage "$2" --argjson round "${3:-0}" --arg outcome "$4" \
     '{time: $t, ticket: $id, stage: $stage, round: $round, outcome: $outcome}' >>"$EVIDENCE/timeline.jsonl"
 }
-stage_start() { ticket_state "$1" running "$2" 0; timeline "$1" "$2" 0 started; }
+# Callers run under `||`, where errexit is off, so every evidence write propagates its own failure.
+stage_start() { ticket_state "$1" running "$2" 0 && timeline "$1" "$2" 0 started; }
 stage_end() { timeline "$1" "$2" 0 "${3:-passed}"; }
 fail() { # ID STAGE REASON LOG
-  ticket_state "$1" failed "$2" 0 "$3" "${4:-}"; timeline "$1" "$2" 0 failed; log "$1 failed: $3"
+  local rc=0
+  ticket_state "$1" failed "$2" 0 "$3" "${4:-}" || rc=1
+  timeline "$1" "$2" 0 failed || rc=1
+  log "$1 failed: $3"; [ "$rc" -eq 0 ] || log "$1: could not record the failure in the evidence"
+  return 0
 }
 
 # ---- agents ----
@@ -101,26 +109,26 @@ commits_ahead() { git -C "$MAIN" rev-list --count "main..$(branch_of "$1")"; }
 
 build() {
   local id=$1 wt="$WORK/$1" br logp="$EVIDENCE/logs/$1-worktree.log"; br="$(branch_of "$1")"
-  stage_start "$id" build
+  stage_start "$id" build || return 1
   git -C "$MAIN" worktree add -q -b "$br" "$wt" main >"$logp" 2>&1 \
     || { fail "$id" build "cannot create worktree $wt on $br" "$logp"; return 1; }
   write_step "$id" build "Implement the ticket in full." || return 1
   [ "$(commits_ahead "$id")" -gt 0 ] || { fail "$id" build "no commits on $br" "$EVIDENCE/logs/$id-build.log"; return 1; }
-  stage_end "$id" build
+  stage_end "$id" build || return 1
 }
 
 verify() {
   local id=$1
-  stage_start "$id" verify
+  stage_start "$id" verify || return 1
   write_step "$id" verify "Prove the ticket on a real instance with the verify skill at $VERIFY_SKILL/SKILL.md, run from this
 worktree. If anything fails, fix it, then verify again until the ticket's behaviour is proved.
 Do not deploy, release or push." || return 1
-  stage_end "$id" verify
+  stage_end "$id" verify || return 1
 }
 
 land() {
   local id=$1 br logp="$EVIDENCE/logs/$1-land"; br="$(branch_of "$1")"
-  stage_start "$id" land
+  stage_start "$id" land || return 1
   git -C "$MAIN" merge -q --ff-only "$br" >"$logp-git.log" 2>&1 \
     || { fail "$id" land "main cannot fast-forward to $br" "$logp-git.log"; return 1; }
   (cd "$MAIN" && "$VERIFY" check) >"$logp-check.log" 2>&1 8>&- \
@@ -134,8 +142,8 @@ land() {
     || { touch "$EVIDENCE/halt"; fail "$id" land "cannot commit done status" "$logp-done.log"; return 1; }
   { git -C "$MAIN" worktree remove --force "$WORK/$id" && git -C "$MAIN" branch -q -d "$br"; } >"$logp-clean.log" 2>&1 \
     || { touch "$EVIDENCE/halt"; fail "$id" land "cannot remove worktree or branch" "$logp-clean.log"; return 1; }
-  ticket_clear "$id"
-  stage_end "$id" land
+  ticket_clear "$id" || { touch "$EVIDENCE/halt"; fail "$id" land "cannot clear the stage snapshot" ""; return 1; }
+  stage_end "$id" land || { touch "$EVIDENCE/halt"; return 1; }
   log "$id landed on main"
 }
 
@@ -153,6 +161,11 @@ preflight() {
   [ "$(git -C "$MAIN" symbolic-ref --short HEAD 2>/dev/null)" = main ] || die "$MAIN: main is not checked out"
   [ -z "$(git -C "$MAIN" status --porcelain)" ] || die "$MAIN: main has uncommitted changes"
   [ -f "$SPEC" ] && compgen -G "$ISSUES/*.md" >/dev/null || die "$SET has no spec.md or no issues/*.md"
+  local f   # worktrees are cut from main, so the spec and every ticket must be committed there
+  for f in "$SET/spec.md" "$SET"/issues/*.md; do
+    git -C "$MAIN" ls-files --error-unmatch -- "$f" >/dev/null 2>&1 \
+      || die "$f is not committed on main, so the worktree would lack it. Commit it (check .gitignore does not exclude .scratch/), then run again"
+  done
   [ -f "$MAIN/.factory.env" ] || die "$MAIN has no .factory.env naming its verify skill (VERIFY_SKILL=<folder>). Run create-verification-skill first"
   VERIFY_SKILL="$(sed -n -E 's/^[[:space:]]*VERIFY_SKILL=["'\'']?([^"'\'']*)["'\'']?[[:space:]]*$/\1/p' "$MAIN/.factory.env" | tail -1)"
   [ -n "$VERIFY_SKILL" ] || die "$MAIN/.factory.env sets no VERIFY_SKILL. Run create-verification-skill first"

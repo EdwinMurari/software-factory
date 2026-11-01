@@ -120,6 +120,10 @@ check "verify skill not committed on main refused" "[ $rc -ne 0 ] && grep -q 'no
 setup; sed -i '2i [ -z "${BGCHECK:-}" ] || { sleep 31 </dev/null >/dev/null 2>\&1 \& echo $! >"$BGPID"; }' .claude/skills/v/verify.sh; git add -A; git commit -qm bg
 export BGPID="$T/bgpid"; BGCHECK=1 run; (cd "$T/proj" && "${F[@]}" run $S) >"$T/run2.log" 2>&1; kill "$(cat "$BGPID" 2>/dev/null)" 2>/dev/null; unset BGCHECK
 check "background process from a check does not hold the run lock" "! grep -q 'already has a run' $T/run2.log"
+setup; echo '.scratch/' >.gitignore; git rm -rq --cached .scratch; git add -A; git commit -qm ign; run
+check "spec and tickets not committed on main refused before any worktree" "[ $rc -ne 0 ] && grep -q 'not committed on main' $T/run.log && [ -z \"\$(git -C $T/proj branch --list 'ticket/*')\" ]"
+setup; mkdir -p $E; echo 'not json' >$E/stage.json; run
+check "failed snapshot write fails the run, keeps the old snapshot, lands nothing" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(cat $E/stage.json)\" = 'not json' ]"
 setup; FACTORY_HOST_DIR=$T/nope run; check "wrong host refused" "[ $rc -ne 0 ] && grep -q 'on Berry' $T/run.log"
 check "preflight leaves no evidence" "[ ! -e $E/run.json ]"
 

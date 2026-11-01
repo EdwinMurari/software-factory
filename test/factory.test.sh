@@ -25,14 +25,14 @@ p="$(cat)"
 case "$p" in *"Implement the ticket"*) cd "$dir" && echo built >built.txt && git add -A && git commit -qm Build ;; esac
 echo ok >"$out"
 X
-# mv shim: HBFAIL=always fails every heartbeat write; HBFAIL=later fails every one after the first.
+# mv shim: HBFAIL=always fails every heartbeat write; trip fails after hbtrip exists and touches hbfailed; HBFAIL=later fails every one after the first.
 cat >"$T/bin/mv" <<'X'
 #!/usr/bin/env bash
 for a; do last=$a; done
 if [ "${last##*/}" = heartbeat ]; then
   case "${HBFAIL:-}" in
     always) exit 1 ;;
-    trip) [ ! -e "$FAKE_STATE/hbtrip" ] || exit 1 ;;
+    trip) [ ! -e "$FAKE_STATE/hbtrip" ] || { touch "$FAKE_STATE/hbfailed"; exit 1; } ;;
     later) if [ -e "$FAKE_STATE/hb1" ]; then touch "$FAKE_STATE/hbfailed"; exit 1; else touch "$FAKE_STATE/hb1"; fi ;;
   esac
 fi
@@ -50,7 +50,7 @@ setup() {
   printf '# 02: u\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/02-u.md
   printf '# 03: v\n\n**Blocked by:** None\n\n**Status:** needs-triage\n' >.scratch/feat/issues/03-v.md
   printf '# verify\n' >.claude/skills/v/SKILL.md
-  printf '#!/usr/bin/env bash\ncase "$1" in check) [ -z "${CHECKDIRT:-}" ] || touch late; [ -z "${MAINDIRT:-}" ] || [ ! -d .git ] || touch late; [ -z "${TRIPHB:-}" ] || [ ! -d .git ] || { touch "$FAKE_STATE/hbtrip"; sleep 3; }; [ ! -f bad ] ;; test) true ;; esac\n' >.claude/skills/v/verify.sh
+  printf '#!/usr/bin/env bash\ncase "$1" in check) [ -z "${CHECKDIRT:-}" ] || touch late; [ -z "${MAINDIRT:-}" ] || [ ! -d .git ] || touch late; [ -z "${TRIPHB:-}" ] || [ ! -d .git ] || { touch "$FAKE_STATE/hbtrip"; for _ in $(seq 100); do [ -e "$FAKE_STATE/hbfailed" ] && break; sleep 0.1; done; }; [ ! -f bad ] ;; test) true ;; esac\n' >.claude/skills/v/verify.sh
   chmod +x .claude/skills/v/verify.sh
   [ "${1:-}" = no-env ] || echo 'VERIFY_SKILL=.claude/skills/v' >.factory.env
   [ "${1:-}" = no-skill ] && rm -r .claude

@@ -8,7 +8,7 @@ mkdir -p "$T/bin" "$T/projects"
 cat >"$T/bin/claude" <<'X'
 #!/usr/bin/env bash
 p="$(cat)"; echo "claude $*" >>"$FAKE_STATE/cli.log"
-[ -z "${SLOW:-}" ] || sleep 3
+[ -z "${SLOW:-}" ] || for _ in $(seq 300); do [ -e "$FAKE_STATE/hbfailed" ] && break; sleep 0.1; done
 case "${FAKE:-}" in nocommit) echo noop; exit 0 ;; dirty) echo x >stray; exit 0 ;; crash) exit 3 ;; esac
 case "$p" in
   *"Implement the ticket"*) echo built >built.txt; [ "${FAKE:-}" = badcheck ] && touch bad; git add -A; git commit -qm Build ;;
@@ -32,7 +32,7 @@ for a; do last=$a; done
 if [ "${last##*/}" = heartbeat ]; then
   case "${HBFAIL:-}" in
     always) exit 1 ;;
-    later) if [ -e "$FAKE_STATE/hb1" ]; then exit 1; else touch "$FAKE_STATE/hb1"; fi ;;
+    later) if [ -e "$FAKE_STATE/hb1" ]; then touch "$FAKE_STATE/hbfailed"; exit 1; else touch "$FAKE_STATE/hb1"; fi ;;
   esac
 fi
 exec /usr/bin/env -S PATH=/usr/bin:/bin mv "$@"
@@ -82,10 +82,10 @@ check "default role is claude sonnet" "grep -q 'claude.*claude-sonnet-5-5' $T/cl
 echo "== heartbeat failures"
 unset FAKE
 setup; HBFAIL=always run
-check "initial heartbeat failure refuses the run" "[ $rc -ne 0 ] && grep -q 'cannot write the heartbeat' $T/run.log && [ \"\$(st 01)\" = ready-for-agent ]"
-rm -f "$T/hb1"; setup; HBFAIL=later SLOW=1 run
+check "initial heartbeat failure refuses the run" "[ $rc -ne 0 ] && grep -q 'cannot write the heartbeat' $T/run.log && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r .status $E/run.json)\" = stopped ]"
+rm -f "$T/hb1" "$T/hbfailed"; setup; HBFAIL=later SLOW=1 run
 check "later heartbeat failure fails the run before landing" "[ $rc -ne 0 ] && [ \"\$(st 01)\" != done ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
-rm -f "$T/hb1"
+rm -f "$T/hb1" "$T/hbfailed"
 
 echo "== role override uses codex"
 setup; IMPLEMENTER=codex:gpt-x:low run

@@ -206,12 +206,13 @@ cmd_run() {
   local id=""
   local c; for c in $(ids); do if is_ready "$c"; then id=$c; break; fi; done
   STARTED="$(now)"
+  HEARTBEAT_PID=""
+  trap '[ -z "$HEARTBEAT_PID" ] || { kill "$HEARTBEAT_PID" 2>/dev/null || true; wait "$HEARTBEAT_PID" 2>/dev/null || true; }; run_state stopped' EXIT
   run_state running
   now | atomic "$EVIDENCE/heartbeat" || die "cannot write the heartbeat"
   # The writer exits on its first failed write; heartbeat_alive then fails the run before landing.
   ( exec 8>&-; while :; do now | atomic "$EVIDENCE/heartbeat" || exit 1; sleep "$HEARTBEAT_SECS"; done ) &
   HEARTBEAT_PID=$!
-  trap 'kill "$HEARTBEAT_PID" 2>/dev/null || true; wait "$HEARTBEAT_PID" 2>/dev/null || true; run_state stopped' EXIT
   [ -n "$id" ] || { log "no ready ticket"; return 0; }
   log "start: $id; implementer $IMPLEMENTER"
   # Any exit that did not record a failure still fails the ticket.

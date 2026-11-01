@@ -79,7 +79,7 @@ agent() {
 # settled ID STAGE: after a writing step the worktree is committed and passes the fast check.
 settled() {
   local wt="$WORK/$1" logp="$EVIDENCE/logs/$1-$2-check.log"
-  [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$1" "$2" "uncommitted or untracked files in $wt"; return 1; }
+  [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$1" "$2" "uncommitted or untracked files in $wt" "$EVIDENCE/logs/$1-$2.log"; return 1; }
   (cd "$wt" && "$VERIFY" check) >"$logp" 2>&1 || { fail "$1" "$2" "check failed" "$logp"; return 1; }
   [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$1" "$2" "the check left uncommitted or untracked files in $wt" "$logp"; return 1; }
 }
@@ -123,6 +123,8 @@ land() {
     || { fail "$id" land "main cannot fast-forward to $br" "$logp-git.log"; return 1; }
   (cd "$MAIN" && "$VERIFY" check) >"$logp-check.log" 2>&1 \
     || { touch "$EVIDENCE/halt"; fail "$id" land "check failed on main" "$logp-check.log"; return 1; }
+  [ -z "$(git -C "$MAIN" status --porcelain)" ] \
+    || { touch "$EVIDENCE/halt"; fail "$id" land "the check left uncommitted or untracked files on main" "$logp-check.log"; return 1; }
   # From here main already holds the ticket. Any failure halts the set, so nothing lands on a half-finished main.
   local f; f="$(file_of "$id")"
   { sed -i -E 's/^(\**[Ss]tatus:\**[[:space:]]*).*/\1done/' "$f" \

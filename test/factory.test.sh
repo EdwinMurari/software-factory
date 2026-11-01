@@ -36,7 +36,7 @@ setup() {
   printf '# 02: u\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/02-u.md
   printf '# 03: v\n\n**Blocked by:** None\n\n**Status:** needs-triage\n' >.scratch/feat/issues/03-v.md
   printf '# verify\n' >.claude/skills/v/SKILL.md
-  printf '#!/usr/bin/env bash\ncase "$1" in check) [ -z "${CHECKDIRT:-}" ] || touch late; [ ! -f bad ] ;; test) true ;; esac\n' >.claude/skills/v/verify.sh
+  printf '#!/usr/bin/env bash\ncase "$1" in check) [ -z "${CHECKDIRT:-}" ] || touch late; [ -z "${MAINDIRT:-}" ] || [ ! -d .git ] || touch late; [ ! -f bad ] ;; test) true ;; esac\n' >.claude/skills/v/verify.sh
   chmod +x .claude/skills/v/verify.sh
   [ "${1:-}" = no-env ] || echo 'VERIFY_SKILL=.claude/skills/v' >.factory.env
   [ "${1:-}" = no-skill ] && rm -r .claude
@@ -75,10 +75,14 @@ for FAKE in nocommit dirty badcheck crash; do
   export FAKE; setup; run
   check "$FAKE: fails, ticket not done, main untouched" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \$(git -C $T/proj rev-list --count main) = 1 ]"
   check "$FAKE: snapshot says failed with a reason" "[ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ] && [ -n \"\$(jq -r '.\"01\".reason // empty' $E/stage.json)\" ]"
+  check "$FAKE: snapshot names a log file" "[ -n \"\$(jq -r '.\"01\".log // empty' $E/stage.json)\" ]"
 done
 unset FAKE
 echo "== check that dirties the worktree"; setup; CHECKDIRT=1 run
 check "late untracked file fails the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
+
+echo "== check that dirties main"; setup; MAINDIRT=1 run
+check "dirty main after landing check fails and halts" "[ $rc -ne 0 ] && [ -f $E/halt ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
 
 echo "== landing failure is reported"; setup
 printf '#!/bin/sh\ngrep -q "Mark ticket" "$1" && exit 1\nexit 0\n' >.git/hooks/commit-msg; chmod +x .git/hooks/commit-msg; run

@@ -110,7 +110,7 @@ commits_ahead() { git -C "$MAIN" rev-list --count "main..$(branch_of "$1")"; }
 build() {
   local id=$1 wt="$WORK/$1" br logp="$EVIDENCE/logs/$1-worktree.log"; br="$(branch_of "$1")"
   stage_start "$id" build || return 1
-  git -C "$MAIN" worktree add -q -b "$br" "$wt" main >"$logp" 2>&1 \
+  git -C "$MAIN" worktree add -q -b "$br" "$wt" main >"$logp" 2>&1 8>&- \
     || { fail "$id" build "cannot create worktree $wt on $br" "$logp"; return 1; }
   write_step "$id" build "Implement the ticket in full." || return 1
   [ "$(commits_ahead "$id")" -gt 0 ] || { fail "$id" build "no commits on $br" "$EVIDENCE/logs/$id-build.log"; return 1; }
@@ -129,7 +129,7 @@ Do not deploy, release or push." || return 1
 land() {
   local id=$1 br logp="$EVIDENCE/logs/$1-land"; br="$(branch_of "$1")"
   stage_start "$id" land || return 1
-  git -C "$MAIN" merge -q --ff-only "$br" >"$logp-git.log" 2>&1 \
+  git -C "$MAIN" merge -q --ff-only "$br" >"$logp-git.log" 2>&1 8>&- \
     || { fail "$id" land "main cannot fast-forward to $br" "$logp-git.log"; return 1; }
   (cd "$MAIN" && "$VERIFY" check) >"$logp-check.log" 2>&1 8>&- \
     || { touch "$EVIDENCE/halt"; fail "$id" land "check failed on main" "$logp-check.log"; return 1; }
@@ -137,10 +137,10 @@ land() {
     || { touch "$EVIDENCE/halt"; fail "$id" land "the check left uncommitted or untracked files on main" "$logp-check.log"; return 1; }
   # From here main already holds the ticket. Any failure halts the set, so nothing lands on a half-finished main.
   local f; f="$(file_of "$id")"
-  { sed -i -E 's/^(\**[Ss]tatus:\**[[:space:]]*).*/\1done/' "$f" \
-      && git -C "$MAIN" commit -q -m "Mark ticket $id done" -- "$(rel_file "$id")"; } >"$logp-done.log" 2>&1 \
+  { sed -i -E '0,/^(\**[Ss]tatus:\**[[:space:]]*).*/s//\1done/' "$f" \
+      && git -C "$MAIN" commit -q -m "Mark ticket $id done" -- "$(rel_file "$id")"; } >"$logp-done.log" 2>&1 8>&- \
     || { touch "$EVIDENCE/halt"; fail "$id" land "cannot commit done status" "$logp-done.log"; return 1; }
-  { git -C "$MAIN" worktree remove --force "$WORK/$id" && git -C "$MAIN" branch -q -d "$br"; } >"$logp-clean.log" 2>&1 \
+  { git -C "$MAIN" worktree remove --force "$WORK/$id" && git -C "$MAIN" branch -q -d "$br"; } >"$logp-clean.log" 2>&1 8>&- \
     || { touch "$EVIDENCE/halt"; fail "$id" land "cannot remove worktree or branch" "$logp-clean.log"; return 1; }
   ticket_clear "$id" || { touch "$EVIDENCE/halt"; fail "$id" land "cannot clear the stage snapshot" ""; return 1; }
   stage_end "$id" land || { touch "$EVIDENCE/halt"; return 1; }

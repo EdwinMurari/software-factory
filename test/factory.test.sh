@@ -117,9 +117,24 @@ setup; run; (cd "$T/proj" && "${F[@]}" run $S) >"$T/run2.log" 2>&1
 check "lock released right after a run" "! grep -q 'already has a run' $T/run2.log"
 setup; echo '.claude/skills/v' >.gitignore; git rm -rq --cached .claude/skills/v; git add -A; git commit -qm ign; run
 check "verify skill not committed on main refused" "[ $rc -ne 0 ] && grep -q 'not committed' $T/run.log"
-setup; sed -i '2i [ -z "${BGCHECK:-}" ] || { sleep 31 </dev/null >/dev/null 2>\&1 \& echo $! >"$BGPID"; }' .claude/skills/v/verify.sh; git add -A; git commit -qm bg
-export BGPID="$T/bgpid"; BGCHECK=1 run; (cd "$T/proj" && "${F[@]}" run $S) >"$T/run2.log" 2>&1; kill "$(cat "$BGPID" 2>/dev/null)" 2>/dev/null; unset BGCHECK
-check "background process from a check does not hold the run lock" "! grep -q 'already has a run' $T/run2.log"
+# Background children wait on a release file (a barrier, not a timer). Each test checks the child is alive during the probe run.
+lockprobe() {   # NAME: run once, then probe a second run while the background child is still alive
+  export BGPID="$T/bgpid" BGREL="$T/bgrel"; rm -f "$BGPID" "$BGREL"
+  run; local pid; pid="$(cat "$BGPID" 2>/dev/null)"
+  alive=0; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && alive=1
+  (cd "$T/proj" && "${F[@]}" run $S) >"$T/run2.log" 2>&1
+  touch "$BGREL"; [ -z "$pid" ] || { for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done; kill "$pid" 2>/dev/null; }
+  unset BGPID BGREL
+}
+BGLOOP='{ for _ in $(seq 600); do [ -e "$BGREL" ] && break; sleep 0.1; done; } </dev/null >/dev/null 2>&1 & echo $! >"$BGPID"'
+setup; sed -i "2i [ -z \"\${BGCHECK:-}\" ] || { $BGLOOP; }" .claude/skills/v/verify.sh; git add -A; git commit -qm bg
+BGCHECK=1 lockprobe; unset BGCHECK
+check "background process from a check does not hold the run lock" "[ $alive -eq 1 ] && ! grep -q 'already has a run' $T/run2.log"
+setup; printf '#!/bin/sh\n[ -z "$BGHOOK" ] || { %s; }\n' "$BGLOOP" >.git/hooks/post-commit; chmod +x .git/hooks/post-commit
+BGHOOK=1 lockprobe; unset BGHOOK
+check "background process from a git hook does not hold the run lock" "[ $alive -eq 1 ] && [ $rc -eq 0 ] && ! grep -q 'already has a run' $T/run2.log"
+setup; printf '# 01: f\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n\n```\n**Status:** example\n```\n' >.scratch/feat/issues/01-t.md; git add -A; git commit -qm ex; run
+check "landing changes only the first status line" "[ $rc -eq 0 ] && grep -q 'Status:\*\* done' $T/proj/.scratch/feat/issues/01-t.md && grep -q 'Status:\*\* example' $T/proj/.scratch/feat/issues/01-t.md"
 setup; echo '.scratch/' >.gitignore; git rm -rq --cached .scratch; git add -A; git commit -qm ign; run
 check "spec and tickets not committed on main refused before any worktree" "[ $rc -ne 0 ] && grep -q 'not committed on main' $T/run.log && [ -z \"\$(git -C $T/proj branch --list 'ticket/*')\" ]"
 setup; mkdir -p $E; echo 'not json' >$E/stage.json; run

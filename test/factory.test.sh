@@ -11,7 +11,7 @@ p="$(cat)"; echo "claude $*" >>"$FAKE_STATE/cli.log"
 [ -z "${SLOW:-}" ] || for _ in $(seq 300); do [ -e "$FAKE_STATE/hbfailed" ] && break; sleep 0.1; done
 case "${FAKE:-}" in nocommit) echo noop; exit 0 ;; dirty) echo x >stray; exit 0 ;; crash) exit 3 ;; esac
 case "$p" in
-  *"Implement the ticket"*) echo built >built.txt; [ "${FAKE:-}" = badcheck ] && touch bad; [ "${FAKE:-}" = breakverify ] && printf '#!/usr/bin/env bash\\nexit 1\\n' >verify.sh; git add -A; git commit -qm Build ;;
+  *"Implement the ticket"*) echo built >built.txt; [ "${FAKE:-}" = badcheck ] && touch bad; [ "${FAKE:-}" = breakverify ] && printf '#!/usr/bin/env bash\\nexit 1\\n' >"${BREAKPATH:-verify.sh}"; git add -A; git commit -qm Build ;;
   *"Prove the ticket"*) ;;
   *) echo "unexpected prompt" >&2; exit 1 ;;
 esac
@@ -148,6 +148,10 @@ setup; echo x >untracked.txt; run; check "untracked file in main refused" "[ $rc
 setup; rm .scratch/feat/issues/*.md; git add -A; git commit -qm none; run; check "empty ticket set refused" "[ $rc -ne 0 ] && grep -q 'no spec.md or no issues' $T/run.log"
 setup; echo "VERIFY_SKILL=$T/proj/.claude/skills/v" >.factory.env; git add -A; git commit -qm abs; run
 check "absolute verify skill path inside main works" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ]"
+setup; ln -s "$T/proj/.claude/skills/v" "$T/vlink"; echo "VERIFY_SKILL=$T/vlink" >.factory.env; git add -A; git commit -qm alias
+BREAKPATH=.claude/skills/v/verify.sh FAKE=breakverify run; unset FAKE
+check "aliased in-repo verify skill runs the worktree's own verify.sh" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \$(git -C $T/proj rev-list --count main) = 2 ]"
+rm -f "$T/vlink"
 setup; run; (cd "$T/proj" && "${F[@]}" run $S) >"$T/run2.log" 2>&1
 check "lock released right after a run" "! grep -q 'already has a run' $T/run2.log"
 setup; echo '.claude/skills/v' >.gitignore; git rm -rq --cached .claude/skills/v; git add -A; git commit -qm ign; run

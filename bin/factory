@@ -176,6 +176,8 @@ preflight() {
   [ -f "$MAIN/.factory.env" ] || die "$MAIN has no .factory.env naming its verify skill (VERIFY_SKILL=<folder>). Run create-verification-skill first"
   VERIFY_SKILL="$(sed -n -E 's/^[[:space:]]*VERIFY_SKILL=["'\'']?([^"'\'']*)["'\'']?[[:space:]]*$/\1/p' "$MAIN/.factory.env" | tail -1)"
   [ -n "$VERIFY_SKILL" ] || die "$MAIN/.factory.env sets no VERIFY_SKILL. Run create-verification-skill first"
+  local phys="$VERIFY_SKILL"; case "$phys" in /*) ;; *) phys="$MAIN/$phys" ;; esac
+  VERIFY_SKILL="$(cd "$phys" 2>/dev/null && pwd -P)" || VERIFY_SKILL="$phys"   # physical path: a symlink into main must not look external
   case "$VERIFY_SKILL" in   # inside main: make it relative so it resolves in each worktree; elsewhere keep it absolute
     "$MAIN") VERIFY_SKILL="." ;;
     "$MAIN"/*) VERIFY_SKILL="${VERIFY_SKILL#"$MAIN"/}" ;;

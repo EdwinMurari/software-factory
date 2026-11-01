@@ -55,7 +55,7 @@ check "exit 0" "[ $rc -eq 0 ]"
 check "01 done" "[ \"\$(st 01)\" = done ]"
 check "02 left (one ticket per run)" "[ \"\$(st 02)\" = ready-for-agent ]"
 check "03 untouched" "[ \"\$(st 03)\" = needs-triage ]"
-check "main has build and done commits" "git -C $T/proj log --format=%s | grep -q Build && git -C $T/proj log -1 --format=%s | grep -q 'Mark ticket 01 done'"
+check "main has the build commit, then a commit that only changes the ticket status" "[ \$(git -C $T/proj rev-list --count main) -ge 3 ] && [ \"\$(git -C $T/proj show -1 --name-only --format=)\" = \"$S/issues/\$(basename \$(ls $T/proj/$S/issues/01-*.md))\" ]"
 check "main clean" "[ -z \"\$(git -C $T/proj status --porcelain)\" ]"
 check "worktree and branch removed" "[ -z \"\$(git -C $T/proj branch --list 'ticket/*')\" ] && [ \$(git -C $T/proj worktree list | wc -l) = 1 ] && [ ! -d $T/work/proj/feat/01 ]"
 check "evidence ignored by git" "[ -d $E ] && git -C $T/proj check-ignore -q $S/factory/run.json"
@@ -85,7 +85,7 @@ echo "== check that dirties main"; setup; MAINDIRT=1 run
 check "dirty main after landing check fails and halts" "[ $rc -ne 0 ] && [ -f $E/halt ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
 
 echo "== landing failure is reported"; setup
-printf '#!/bin/sh\ngrep -q "Mark ticket" "$1" && exit 1\nexit 0\n' >.git/hooks/commit-msg; chmod +x .git/hooks/commit-msg; run
+printf '#!/bin/sh\ngit diff --cached --name-only | grep -q "^.scratch/feat/issues/01-" && exit 1\nexit 0\n' >.git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; run
 check "rejected status commit fails the run and halts" "[ $rc -ne 0 ] && [ -f $E/halt ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
 
 echo "== no commits message"; export FAKE=nocommit; setup; run; unset FAKE

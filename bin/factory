@@ -136,12 +136,14 @@ land() {
   [ -z "$(git -C "$MAIN" status --porcelain)" ] \
     || { touch "$EVIDENCE/halt"; fail "$id" land "the check left uncommitted or untracked files on main" "$logp-check.log"; return 1; }
   # From here main already holds the ticket. Any failure halts the set, so nothing lands on a half-finished main.
+  heartbeat_alive "$id" || { touch "$EVIDENCE/halt"; return 1; }
   local f; f="$(file_of "$id")"
   { sed -i -E '0,/^(\**[Ss]tatus:\**[[:space:]]*).*/s//\1done/' "$f" \
       && git -C "$MAIN" commit -q -m "Mark ticket $id done" -- "$(rel_file "$id")"; } >"$logp-done.log" 2>&1 8>&- \
     || { touch "$EVIDENCE/halt"; fail "$id" land "cannot commit done status" "$logp-done.log"; return 1; }
   { git -C "$MAIN" worktree remove --force "$WORK/$id" && git -C "$MAIN" branch -q -d "$br"; } >"$logp-clean.log" 2>&1 8>&- \
     || { touch "$EVIDENCE/halt"; fail "$id" land "cannot remove worktree or branch" "$logp-clean.log"; return 1; }
+  heartbeat_alive "$id" || { touch "$EVIDENCE/halt"; return 1; }
   ticket_clear "$id" || { touch "$EVIDENCE/halt"; fail "$id" land "cannot clear the stage snapshot" ""; return 1; }
   stage_end "$id" land || { touch "$EVIDENCE/halt"; return 1; }
   log "$id landed on main"
@@ -175,6 +177,7 @@ preflight() {
   VERIFY_SKILL="$(sed -n -E 's/^[[:space:]]*VERIFY_SKILL=["'\'']?([^"'\'']*)["'\'']?[[:space:]]*$/\1/p' "$MAIN/.factory.env" | tail -1)"
   [ -n "$VERIFY_SKILL" ] || die "$MAIN/.factory.env sets no VERIFY_SKILL. Run create-verification-skill first"
   case "$VERIFY_SKILL" in   # inside main: make it relative so it resolves in each worktree; elsewhere keep it absolute
+    "$MAIN") VERIFY_SKILL="." ;;
     "$MAIN"/*) VERIFY_SKILL="${VERIFY_SKILL#"$MAIN"/}" ;;
   esac
   local skill_dir="$VERIFY_SKILL"; case "$VERIFY_SKILL" in /*) ;; *) skill_dir="$MAIN/$VERIFY_SKILL" ;; esac

@@ -11,7 +11,7 @@ p="$(cat)"; echo "claude $*" >>"$FAKE_STATE/cli.log"
 [ -z "${SLOW:-}" ] || for _ in $(seq 300); do [ -e "$FAKE_STATE/hbfailed" ] && break; sleep 0.1; done
 case "${FAKE:-}" in nocommit) echo noop; exit 0 ;; dirty) echo x >stray; exit 0 ;; crash) exit 3 ;; esac
 case "$p" in
-  *"Implement the ticket"*) echo built >built.txt; [ "${FAKE:-}" = badcheck ] && touch bad; git add -A; git commit -qm Build ;;
+  *"Implement the ticket"*) echo built >built.txt; [ "${FAKE:-}" = badcheck ] && touch bad; [ "${FAKE:-}" = breakverify ] && printf '#!/usr/bin/env bash\\nexit 1\\n' >verify.sh; git add -A; git commit -qm Build ;;
   *"Prove the ticket"*) ;;
   *) echo "unexpected prompt" >&2; exit 1 ;;
 esac
@@ -32,6 +32,7 @@ for a; do last=$a; done
 if [ "${last##*/}" = heartbeat ]; then
   case "${HBFAIL:-}" in
     always) exit 1 ;;
+    trip) [ ! -e "$FAKE_STATE/hbtrip" ] || exit 1 ;;
     later) if [ -e "$FAKE_STATE/hb1" ]; then touch "$FAKE_STATE/hbfailed"; exit 1; else touch "$FAKE_STATE/hb1"; fi ;;
   esac
 fi
@@ -49,7 +50,7 @@ setup() {
   printf '# 02: u\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/02-u.md
   printf '# 03: v\n\n**Blocked by:** None\n\n**Status:** needs-triage\n' >.scratch/feat/issues/03-v.md
   printf '# verify\n' >.claude/skills/v/SKILL.md
-  printf '#!/usr/bin/env bash\ncase "$1" in check) [ -z "${CHECKDIRT:-}" ] || touch late; [ -z "${MAINDIRT:-}" ] || [ ! -d .git ] || touch late; [ ! -f bad ] ;; test) true ;; esac\n' >.claude/skills/v/verify.sh
+  printf '#!/usr/bin/env bash\ncase "$1" in check) [ -z "${CHECKDIRT:-}" ] || touch late; [ -z "${MAINDIRT:-}" ] || [ ! -d .git ] || touch late; [ -z "${TRIPHB:-}" ] || [ ! -d .git ] || { touch "$FAKE_STATE/hbtrip"; sleep 3; }; [ ! -f bad ] ;; test) true ;; esac\n' >.claude/skills/v/verify.sh
   chmod +x .claude/skills/v/verify.sh
   [ "${1:-}" = no-env ] || echo 'VERIFY_SKILL=.claude/skills/v' >.factory.env
   [ "${1:-}" = no-skill ] && rm -r .claude
@@ -85,7 +86,20 @@ setup; HBFAIL=always run
 check "initial heartbeat failure refuses the run" "[ $rc -ne 0 ] && grep -q 'cannot write the heartbeat' $T/run.log && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r .status $E/run.json)\" = stopped ]"
 rm -f "$T/hb1" "$T/hbfailed"; setup; HBFAIL=later SLOW=1 run
 check "later heartbeat failure fails the run before landing" "[ $rc -ne 0 ] && [ \"\$(st 01)\" != done ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
-rm -f "$T/hb1" "$T/hbfailed"
+rm -f "$T/hb1" "$T/hbfailed" "$T/hbtrip"
+setup; HBFAIL=trip TRIPHB=1 run
+check "heartbeat failure during landing halts the set" "[ $rc -ne 0 ] && [ \"\$(jq -r .halted $E/run.json)\" = true ] && [ -f $E/halt ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
+rm -f "$T/hbtrip"
+
+echo "== verify skill at the repository root"
+setup; git rm -q -r --cached .claude >/dev/null; mv .claude/skills/v/verify.sh verify.sh; mv .claude/skills/v/SKILL.md SKILL.md; rm -rf .claude
+echo "VERIFY_SKILL=$T/proj" >.factory.env; git add -A; git commit -qm rootskill
+run
+check "root skill runs the worktree's own verify.sh" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ]"
+setup; git rm -q -r --cached .claude >/dev/null; mv .claude/skills/v/verify.sh verify.sh; mv .claude/skills/v/SKILL.md SKILL.md; rm -rf .claude
+echo "VERIFY_SKILL=$T/proj" >.factory.env; git add -A; git commit -qm rootskill
+FAKE=breakverify run; unset FAKE
+check "root skill: a branch that breaks verify.sh never reaches main" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \$(git -C $T/proj rev-list --count main) = 2 ]"
 
 echo "== role override uses codex"
 setup; IMPLEMENTER=codex:gpt-x:low run

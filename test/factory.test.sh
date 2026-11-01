@@ -137,6 +137,9 @@ setup; printf '# 01: f\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n\
 check "landing changes only the first status line" "[ $rc -eq 0 ] && grep -q 'Status:\*\* done' $T/proj/.scratch/feat/issues/01-t.md && grep -q 'Status:\*\* example' $T/proj/.scratch/feat/issues/01-t.md"
 setup; echo '.scratch/' >.gitignore; git rm -rq --cached .scratch; git add -A; git commit -qm ign; run
 check "spec and tickets not committed on main refused before any worktree" "[ $rc -ne 0 ] && grep -q 'not committed on main' $T/run.log && [ -z \"\$(git -C $T/proj branch --list 'ticket/*')\" ]"
+setup; printf '.scratch/feat/issues/04-x.md\n' >.gitignore; git add -A; git commit -qm ign2; printf '# 04: x\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/04-x.md
+(cd "$T/proj/.scratch/feat" && "${F[@]}" run .) >"$T/run.log" 2>&1; rc=$?
+check "untracked ticket refused when run from the set folder" "[ $rc -ne 0 ] && grep -q '04-x.md is not committed' $T/run.log && [ -z \"\$(git -C $T/proj branch --list 'ticket/*')\" ]"
 setup; mkdir -p $E; echo 'not json' >$E/stage.json; run
 check "failed snapshot write fails the run, keeps the old snapshot, lands nothing" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(cat $E/stage.json)\" = 'not json' ]"
 setup; FACTORY_HOST_DIR=$T/nope run; check "wrong host refused" "[ $rc -ne 0 ] && grep -q 'on Berry' $T/run.log"

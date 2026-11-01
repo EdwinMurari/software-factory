@@ -162,7 +162,8 @@ preflight() {
   [ -z "$(git -C "$MAIN" status --porcelain)" ] || die "$MAIN: main has uncommitted changes"
   [ -f "$SPEC" ] && compgen -G "$ISSUES/*.md" >/dev/null || die "$SET has no spec.md or no issues/*.md"
   local f   # worktrees are cut from main, so the spec and every ticket must be committed there
-  for f in "$SET/spec.md" "$SET"/issues/*.md; do
+  for f in "$SPEC" "$ISSUES"/*.md; do
+    f=${f#"$MAIN"/}   # repository-relative, whatever the current directory is
     git -C "$MAIN" ls-files --error-unmatch -- "$f" >/dev/null 2>&1 \
       || die "$f is not committed on main, so the worktree would lack it. Commit it (check .gitignore does not exclude .scratch/), then run again"
   done

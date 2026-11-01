@@ -1,42 +1,58 @@
 #!/usr/bin/env bash
-# Bootstrap factory: builds one to-tickets ticket set with fresh agents on Berry, until the real factory replaces it.
-# Generalised from the stock-analyst orchestrator. Each ready ticket (ready-for-agent, all blockers done) runs these
-# stages in its own worktree:
+# Build the simple-factory tickets with fresh agents on Berry, until the new factory replaces this script.
+# Two ticket sets, one per repository, run side by side:
+#   simple-factory         in this repository (.scratch/simple-factory)
+#   simple-factory-viewer  in the run viewer (.scratch/simple-factory-viewer)
+# Each ready ticket (ready-for-agent, all blockers done) runs these stages in its own worktree:
 #   1. build:   the implementer, in poteto mode, implements the ticket.
 #   2. review:  fresh reviewers use the code-review skill; a fresh implementer fixes; repeat until clean.
 #   3. quality: the same loop with the thermo-nuclear-code-quality-review skill.
-#   4. land, one ticket of the set at a time: merge main into the branch (the merger resolves conflicts),
-#      verify on a real instance with the project's verify skill (the implementer fixes what fails),
-#      fast-forward main, check main, mark the ticket done.
-# The project root needs a .factory.env with VERIFY_SKILL=<folder holding SKILL.md and verify.sh check|test>.
-# Run on Berry from the project's main checkout, inside tmux so it survives an SSH drop:
-#   tmux new -d -s factory-<feature> 'scripts/bootstrap-factory.sh run <project>/.scratch/<feature>'
-#   scripts/bootstrap-factory.sh status|retry <project>/.scratch/<feature> [ID...]
+#   4. land, one ticket of a set at a time: merge main into the branch (the merger resolves conflicts),
+#      verify on a real instance with the repository's verify skill (the implementer fixes what fails),
+#      then fast-forward main.
+# Run on Berry from this repository's main checkout, inside tmux so it survives an SSH drop:
+#   tmux new -d -s factory-orch 'scripts/orchestrate.sh run 2>&1 | tee -a /srv/appdata/berry/work/orchestrate.log'
+#   scripts/orchestrate.sh status | retry SET ID...
 # Roles are cli:model[:effort]. REVIEWERS is a space-separated list; a round is clean when every reviewer is clean.
 set -euo pipefail
 
+HERE="${ORCH_MAIN:-$(cd "$(dirname "$0")/.." && pwd)}"   # ORCH_MAIN is set when the running copy re-executes
+unset ORCH_MAIN
+VIEWER_MAIN="${VIEWER_MAIN:-/srv/appdata/berry/projects/apps/factory-run-viewer}"
+# Each set: repository main checkout, ticket set folder, verify skill folder (both relative to the repository).
+SETS=(
+  "$HERE .scratch/simple-factory .claude/skills/verify-software-factory"
+  "$VIEWER_MAIN .scratch/simple-factory-viewer .claude/skills/verify-factory-run-viewer"
+)
+WORK_ROOT="${WORK_ROOT:-/srv/appdata/berry/work}"   # outside Syncthing, so worktrees never sync to the Mac
 IMPLEMENTER="${IMPLEMENTER:-claude:claude-sonnet-5-5}"
 REVIEWERS="${REVIEWERS:-codex:gpt-6.1-sol:high}"
 MERGER="${MERGER:-claude:claude-opus-5-5}"
-MAX_PARALLEL="${MAX_PARALLEL:-2}"
+MAX_PARALLEL="${MAX_PARALLEL:-2}"   # per ticket set
 MIN_FREE_MB="${MIN_FREE_MB:-2048}"
 MAX_ROUNDS="${MAX_ROUNDS:-5}"   # review rounds per loop before the ticket fails, so a loop never runs forever
+# Non-interactive shells on Berry lack the agent CLIs and Node. Appended, so earlier entries win.
+export PATH="$PATH:/home/berry/.local/bin:/home/berry/.nvm/versions/node/v26.5.0/bin"
+# Berry has no git identity configured; agents and landings commit as the identity Berry's history already uses.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-berry}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-berry@gl502.local}"
+export GIT_COMMITTER_NAME="${GIT_COMMITTER_NAME:-$GIT_AUTHOR_NAME}" GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-$GIT_AUTHOR_EMAIL}"
 
-log() { echo "$(TZ=Australia/Brisbane date '+%H:%M AEST') $*"; }
-die() { echo "factory: $*" >&2; exit 1; }
-usage() { echo "usage: $0 run|status <ticket-set> | retry <ticket-set> ID..." >&2; exit 2; }
+log() { echo "$(TZ=Australia/Brisbane date '+%H:%M AEST') [$FEATURE] $*"; }
+die() { echo "orchestrate: $*" >&2; exit 1; }
 
-[ "$#" -ge 2 ] || usage
-CMD=$1 SET="$(cd "$2" && pwd)" || die "no ticket set at $2"
-shift 2
-MAIN="$(git -C "$SET" rev-parse --show-toplevel)"
-ISSUES="$SET/issues"
-SPEC="${SET#"$MAIN"/}/spec.md"
-FEATURE="${SET##*/}"
-WORK="${FACTORY_WORK:-/srv/appdata/berry/work}/${MAIN##*/}/$FEATURE"   # outside Syncthing, so worktrees never sync to the Mac
-STATE="$WORK/state"
-VERIFY_SKILL="$(sed -n 's/^VERIFY_SKILL=//p' "$MAIN/.factory.env" 2>/dev/null | tail -1 || true)"
-VERIFY="$VERIFY_SKILL/verify.sh"   # relative, so it resolves inside each worktree
+# use_set "MAIN SET VERIFY_SKILL": point every function below at one ticket set.
+use_set() {
+  local set
+  read -r MAIN set VERIFY_SKILL <<<"$1"
+  ISSUES="$MAIN/$set/issues"
+  SPEC="$set/spec.md"
+  FEATURE="${set##*/}"
+  WORK="$WORK_ROOT/${MAIN##*/}/$FEATURE"
+  STATE="$WORK/state"
+  VERIFY="$VERIFY_SKILL/verify.sh"   # relative, so it resolves inside each worktree
+}
+# find_set FEATURE: select the set with that ticket set folder name.
+find_set() { local s; for s in "${SETS[@]}"; do use_set "$s"; [ "$FEATURE" != "$1" ] || return 0; done; die "no ticket set $1"; }
 
 ids() { local f; for f in "$ISSUES"/*.md; do f=${f##*/}; echo "${f%%-*}"; done; }
 file_of() { local f; for f in "$ISSUES/$1"-*.md; do echo "$f"; return; done; }
@@ -193,34 +209,31 @@ ticket_job() {
   build "$id" || return 1
   review_loop "$id" review code-review || return 1
   review_loop "$id" quality thermo-nuclear-code-quality-review || return 1
-  # One landing per ticket set at a time; main only moves by fast-forward, so a race with another set fails safely.
+  # One landing per ticket set at a time: main has one writer per set, and the verify skill runs one instance.
   exec 9>"$STATE/land.lock"
   flock 9
   land "$id"
 }
 
 preflight() {
-  local role
-  [ "$(uname -s)" = Linux ] && [ -d /srv/appdata/berry/projects ] || die "run this on Berry"
-  for role in $IMPLEMENTER $REVIEWERS $MERGER; do command -v "${role%%:*}" >/dev/null || die "${role%%:*} CLI not found"; done
   [ "$(git -C "$MAIN" rev-parse --absolute-git-dir)" = "$(git -C "$MAIN" rev-parse --path-format=absolute --git-common-dir)" ] \
-    || die "run from the main checkout, not a worktree"
-  [ "$(git -C "$MAIN" symbolic-ref --short HEAD)" = main ] || die "main is not checked out in $MAIN"
-  [ -z "$(git -C "$MAIN" status --porcelain --untracked-files=no)" ] || die "main has uncommitted changes"
-  [ -n "$(ids | head -1)" ] && git -C "$MAIN" ls-files --error-unmatch "$SET/spec.md" "$ISSUES" >/dev/null 2>&1 \
-    || die "commit the ticket set's spec and issues on main first"
-  [ -n "$VERIFY_SKILL" ] && [ -f "$MAIN/$VERIFY_SKILL/SKILL.md" ] && [ -x "$MAIN/$VERIFY" ] \
-    || die "no verify skill: set VERIFY_SKILL in .factory.env to a folder with SKILL.md and verify.sh; run create-verification-skill"
-  [ ! -f "$STATE/halt" ] || die "halted after a landing failed; fix main, then run: $0 retry $SET ID..."
+    || die "$MAIN: run from the main checkout, not a worktree"
+  [ "$(git -C "$MAIN" symbolic-ref --short HEAD)" = main ] || die "$MAIN: main is not checked out"
+  [ -z "$(git -C "$MAIN" status --porcelain --untracked-files=no)" ] || die "$MAIN: main has uncommitted changes"
+  [ -n "$(ids | head -1)" ] && git -C "$MAIN" ls-files --error-unmatch "$MAIN/$SPEC" "$ISSUES" >/dev/null 2>&1 \
+    || die "$MAIN: commit the ticket set $SPEC and its issues on main first"
+  [ -f "$MAIN/$VERIFY_SKILL/SKILL.md" ] && [ -x "$MAIN/$VERIFY" ] \
+    || die "$MAIN: no verify skill at $VERIFY_SKILL; add one first"
+  [ ! -f "$STATE/halt" ] || die "$FEATURE halted after a landing failed; fix main, then run: $0 retry $FEATURE ID..."
   mkdir -p "$STATE/logs" "$STATE/running" "$STATE/failed" "$STATE/passed"
   rm -f "$STATE/running/"*   # left by an interrupted run; their worktrees, branches and passed stages are reused
 }
 
-cmd_run() {
-  preflight
+# run_set: build one ticket set until no ticket can start.
+run_set() {
   local -A pid_of=()
   local id pid
-  log "start $SET: up to $MAX_PARALLEL tickets; implementer $IMPLEMENTER, reviewers $REVIEWERS, merger $MERGER"
+  log "start: up to $MAX_PARALLEL tickets; implementer $IMPLEMENTER, reviewers $REVIEWERS, merger $MERGER"
   while :; do
     for id in $(ids); do
       [ "${#pid_of[@]}" -lt "$MAX_PARALLEL" ] || break
@@ -236,41 +249,56 @@ cmd_run() {
     wait -n -p pid "${pid_of[@]}" || true
     for id in "${!pid_of[@]}"; do [ "${pid_of[$id]}" != "$pid" ] || unset "pid_of[$id]"; done
   done
+  log "stopped"
+}
+
+cmd_run() {
+  [ "$(uname -s)" = Linux ] && [ -d /srv/appdata/berry/projects ] || die "run this on Berry"
+  local role s
+  for role in $IMPLEMENTER $REVIEWERS $MERGER; do command -v "${role%%:*}" >/dev/null || die "${role%%:*} CLI not found"; done
+  for s in "${SETS[@]}"; do use_set "$s"; preflight; done   # refuse before any set starts
+  for s in "${SETS[@]}"; do ( use_set "$s"; run_set ) & done
+  wait
   cmd_status
 }
 
 cmd_status() {
-  local id state
-  for id in $(ids); do
-    is_done "$id" && continue
-    if is_running "$id"; then state=running
-    elif is_failed "$id"; then state="failed: $(cat "$STATE/failed/$id")"
-    elif ! is_for_agent "$id"; then state="not for agent: $(status_of "$id")"
-    elif deps_done "$id"; then state=ready
-    else state="blocked by $(for d in $(deps_of "$id"); do is_done "$d" || printf '%s ' "$d"; done)"
-    fi
-    printf '%-4s %s\n' "$id" "$state"
+  local s id state
+  for s in "${SETS[@]}"; do
+    use_set "$s"
+    echo "$FEATURE ($MAIN)"
+    for id in $(ids); do
+      is_done "$id" && continue
+      if is_running "$id"; then state=running
+      elif is_failed "$id"; then state="failed: $(cat "$STATE/failed/$id")"
+      elif ! is_for_agent "$id"; then state="not for agent: $(status_of "$id")"
+      elif deps_done "$id"; then state=ready
+      else state="blocked by $(for d in $(deps_of "$id"); do is_done "$d" || printf '%s ' "$d"; done)"
+      fi
+      printf '  %-4s %s\n' "$id" "$state"
+    done
+    [ ! -f "$STATE/halt" ] || echo "  HALTED: a landing failed. Fix main, then: $0 retry $FEATURE ID..."
   done
-  [ ! -f "$STATE/halt" ] || echo "HALTED: a landing failed. Fix main, then: $0 retry $SET ID..."
 }
 
 cmd_retry() {
-  [ "$#" -gt 0 ] || usage
+  [ "$#" -ge 2 ] || die "usage: $0 retry SET ID..."
+  find_set "$1"; shift
   local id; for id in "$@"; do rm -f "$STATE/failed/$id"; done
   rm -f "$STATE/halt"
-  echo "retry: $* ready again; run: $0 run $SET"
+  echo "retry: $FEATURE $* ready again; run: $0 run"
 }
 
-case "$CMD" in
+case "${1:-}" in
   run)
     # Run a copy, so a ticket that lands a change to this script cannot change the running one.
-    if [ -z "${FACTORY_COPY:-}" ]; then
-      mkdir -p "$STATE"; cp "$0" "$STATE/factory.sh"
-      FACTORY_COPY=1 exec bash "$STATE/factory.sh" run "$SET"
+    if [ -z "${ORCH_COPY:-}" ]; then
+      mkdir -p "$WORK_ROOT/${HERE##*/}"; cp "$0" "$WORK_ROOT/${HERE##*/}/orchestrate.sh"
+      ORCH_COPY=1 ORCH_MAIN="$HERE" exec bash "$WORK_ROOT/${HERE##*/}/orchestrate.sh" run
     fi
-    unset FACTORY_COPY
+    unset ORCH_COPY
     cmd_run ;;
   status) cmd_status ;;
-  retry) cmd_retry "$@" ;;
-  *) usage ;;
+  retry) shift; cmd_retry "$@" ;;
+  *) echo "usage: $0 run|status|retry SET ID..." >&2; exit 2 ;;
 esac

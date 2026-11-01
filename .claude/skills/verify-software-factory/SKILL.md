@@ -1,0 +1,30 @@
+---
+name: verify-software-factory
+description: Check, test and prove the software factory script on Berry with a throwaway project and fake agents. Use to run the factory's tests in a TDD loop, or to prove a factory ticket's behaviour on a real run before it lands.
+---
+
+# Verify Software Factory
+
+The factory is a bash script that runs on Berry (`ssh gl502`) only. It uses Linux tools (`flock`, `/proc/meminfo`, bash 5). Run everything below on Berry. Below, `V` means `.claude/skills/verify-software-factory/verify.sh` in the checkout you work in.
+
+## Test loop
+
+```bash
+V test    # every test/*.test.sh
+V check   # bash -n on tracked scripts, shellcheck when installed, then V test
+```
+
+A test file is a bash script under `test/` named `*.test.sh` that exits non-zero on failure. It builds its own throwaway Git repository in `mktemp -d`, puts fake `claude` and `codex` executables first on `PATH`, runs the real factory command, and asserts only on what a user sees: ticket `Status:` lines, `main`'s commits, remaining branches and worktrees, the `factory/` evidence folder, `status` output and exit codes. Run `V check` before you call a ticket done.
+
+## Real-instance proof
+
+A real instance is a real factory run on a throwaway project. It never uses real agents and never touches a real project.
+
+1. `D=$(V evidence-dir <ticket>)`.
+2. In `mktemp -d`, create a Git repository on `main` with: a ticket set in `.scratch/<feature>/` (`spec.md` and `issues/NN-slug.md` tickets with `Blocked by:` and `Status:` lines, as `to-tickets` writes them); a fake verify skill whose `verify.sh check` and `test` pass; and whatever project setting the factory requires. Commit it.
+3. Write fake `claude` and `codex` scripts in another temporary folder and put it first on `PATH`. They act from the prompt on stdin: commit a change for build and fix prompts, print `VERDICT: CLEAN` or `VERDICT: FINDINGS` for review prompts, and resolve a conflict for merge prompts. Use environment switches to drive the failure the ticket is about.
+4. Point the factory's work folder at a temporary folder (never the real `/srv/appdata/berry/work`), then run the factory command from this worktree against the throwaway ticket set.
+5. Show the ticket's behaviour: ticket files, `git log --oneline` on `main`, `git branch`, `git worktree list`, the factory's `status` output and exit code, and the evidence folder. Save the commands and their output to `$D/transcript.txt`.
+6. Delete the temporary folders. Keep `$D`.
+
+Report the evidence folder path in your final message.

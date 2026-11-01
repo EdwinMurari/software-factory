@@ -7,6 +7,6 @@
 **Status:** ready-for-agent
 
 - [ ] The skill and README describe only the new flow and hold no quality, testing or review rules
-- [ ] The old runner, its tests, deploy scripts and references are gone, and so is the bootstrap factory script
+- [ ] The old runner, its tests, deploy scripts and references are gone, and so is the orchestrator script (`scripts/orchestrate.sh`)
 - [ ] `factory` on Berry's `PATH` runs the script
 - [ ] The repository's checks pass

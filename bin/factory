@@ -144,22 +144,23 @@ build() {
   if [ -d "$wt" ]; then
     [ "$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null)" = "$wt" ] && [ "$(git -C "$wt" symbolic-ref --short HEAD 2>/dev/null)" = "$br" ] \
       || { fail "$id" build "worktree $wt is not on $br" "$logp"; return 1; }
-    settled "$id" build "$EVIDENCE/logs/$id-build" 0 || return 1
-    marker_passed "$id" build && return 0
   else
     if git -C "$MAIN" show-ref --verify --quiet "refs/heads/$br"; then
       git -C "$MAIN" worktree add -q "$wt" "$br" >"$logp" 2>&1 6>&- 7>&- 8>&- \
         || { fail "$id" build "cannot reuse worktree $wt on $br" "$logp"; return 1; }
-      settled "$id" build "$EVIDENCE/logs/$id-build" 0 || return 1
     else
       git -C "$MAIN" worktree add -q -b "$br" "$wt" main >"$logp" 2>&1 6>&- 7>&- 8>&- \
         || { fail "$id" build "cannot create worktree $wt on $br" "$logp"; return 1; }
     fi
   fi
-  stage_start "$id" build || return 1
+  [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$id" build "uncommitted or untracked files in $wt" "$EVIDENCE/logs/$id-build.log"; return 1; }
   if [ "$(commits_ahead "$id")" -gt 0 ] || build_completed "$id"; then
+    settled "$id" build "$EVIDENCE/logs/$id-build" 0 || return 1
+    marker_passed "$id" build && return 0
+    stage_start "$id" build || return 1
     mark_passed "$id" build && stage_end "$id" build; return
   fi
+  stage_start "$id" build || return 1
   write_step "$id" build "Implement the ticket in full." || return 1
   [ "$(commits_ahead "$id")" -gt 0 ] || { fail "$id" build "no commits on $br" "$EVIDENCE/logs/$id-build.log"; return 1; }
   mark_passed "$id" build && stage_end "$id" build || return 1

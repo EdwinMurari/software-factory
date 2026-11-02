@@ -71,7 +71,8 @@ esac
 # Review: RV is a list of KEY=ACTION, KEY = skill/model/round. Default CLEAN. Actions: CLEAN FINDINGS NOVERDICT EDIT COMMIT.
 n=$(( $(cat "$FAKE_STATE/cnt-$skill-$model" 2>/dev/null || echo 0) + 1 )); echo $n >"$FAKE_STATE/cnt-$skill-$model"
 if [ -n "${WAIT_FIRST_LANDING:-}" ] && [ "${dir##*/}" = 02 ] && [ "$skill" = quality ]; then
-  while [ ! -e "$FAKE_STATE/landing-check" ]; do sleep 0.1; done
+  for _ in $(seq 300); do [ -e "$FAKE_STATE/landing-check" ] && break; sleep 0.1; done
+  [ -e "$FAKE_STATE/landing-check" ] || { echo 'landing barrier timed out' >&2; exit 1; }
 fi
 if [ -n "${REVIEW_BARRIER:-}" ] && [ "$skill" = quality ]; then
   touch "$FAKE_STATE/quality-started"
@@ -252,6 +253,12 @@ sed -i '3i if [ -n "${LAND_BARRIER:-}" ] && [ -n "$landed" ]; then echo "$BASHPI
 git add -A; git commit -qm barrier
 (cd "$T/proj" && LAND_BARRIER=1 WAIT_FIRST_LANDING=1 exec "${F[@]}" run "$S") >"$T/landing-race.log" 2>&1 & runner=$!
 for _ in $(seq 200); do [ -s "$T/landing-pid" ] && [ -f "$E/timeline.jsonl" ] && jq -se 'any(.[]; .ticket == "02" and .stage == "quality" and .outcome == "clean")' "$E/timeline.jsonl" >/dev/null 2>&1 && break; sleep 0.1; done
+if [ ! -s "$T/landing-pid" ] || ! jq -se 'any(.[]; .ticket == "02" and .stage == "quality" and .outcome == "clean")' "$E/timeline.jsonl" >/dev/null 2>&1; then
+  echo 'FAIL: landing race barrier timed out' >&2
+  kill -TERM "$runner" 2>/dev/null || true
+  wait "$runner" || true
+  exit 1
+fi
 landing_pid="$(cat "$T/landing-pid" 2>/dev/null)"
 landing_group="$(ps -o pgid= -p "${landing_pid:-0}" | tr -d ' ')"
 kill -STOP "$runner"
@@ -358,6 +365,21 @@ setup; touch base-bad; sed -i 's/\[ ! -f bad \]/[ ! -f bad ] \&\& [ ! -f base-ba
 git add -A; git commit -qm broken-base
 REPAIR_BASE=1 run
 check "fresh implementer can repair a failing base check" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ]"
+for reuse in branch worktree; do
+  setup; touch base-bad; sed -i 's/\[ ! -f bad \]/[ ! -f bad ] \&\& [ ! -f base-bad ]/' .claude/skills/v/verify.sh
+  git add -A; git commit -qm broken-base
+  git branch ticket/feat-01
+  if [ "$reuse" = worktree ]; then mkdir -p "$T/work/proj/feat"; git worktree add -q "$T/work/proj/feat/01" ticket/feat-01; fi
+  REPAIR_BASE=1 run
+  check "unbuilt reused $reuse can repair a failing base check" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ]"
+done
+setup; mkdir -p "$T/work/proj/feat"; git worktree add -q -b ticket/feat-01 "$T/work/proj/feat/01"
+touch "$T/work/proj/feat/01/stray"; run
+check "unbuilt reused worktree must be clean before implementation" "[ $rc -ne 0 ] && [ \"\$(jq -r '.\"01\".reason' $E/stage.json)\" != 'check failed' ] && [ ! -f $T/cli.log ]"
+setup; mkdir -p "$T/work/proj/feat"; git worktree add -q -b ticket/feat-01 "$T/work/proj/feat/01"
+(cd "$T/work/proj/feat/01" && touch bad && git add bad && git commit -qm broken-build)
+run
+check "reused branch with commits must pass the check before review" "[ $rc -ne 0 ] && [ \"\$(jq -r '.\"01\".reason' $E/stage.json)\" = 'check failed' ] && [ ! -f $T/cli.log ]"
 
 echo "== failures"
 for FAKE in nocommit dirty badcheck crash; do

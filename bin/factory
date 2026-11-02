@@ -273,7 +273,7 @@ PROMPT
 }
 
 land() {
-  local id=$1 br logp="$EVIDENCE/logs/$1-land"; br="$(branch_of "$1")"
+  local id=$1 br current state logp="$EVIDENCE/logs/$1-land"; br="$(branch_of "$1")"
   stage_start "$id" land || return 1
   (
     flock -xn 6 || { fail "$id" land "main checkout is busy"; exit 1; }
@@ -282,7 +282,17 @@ land() {
     [ ! -f "$EVIDENCE/halt" ] || { fail "$id" land "ticket set is halted"; exit 1; }
     touch "$EVIDENCE/landing-$id" || { fail "$id" land "cannot record landing"; exit 1; }
     git -C "$MAIN" merge -q --ff-only "$br" >"$logp-git.log" 2>&1 6>&- 7>&- 8>&- \
-      || { rm -f "$EVIDENCE/landing-$id"; fail "$id" land "main cannot fast-forward to $br" "$logp-git.log"; exit 1; }
+      || {
+        if current="$(git -C "$MAIN" rev-parse main)" && [ "$current" = "$MERGED_MAIN" ] \
+          && state="$(git -C "$MAIN" status --porcelain)" && [ -z "$state" ]; then
+          rm -f "$EVIDENCE/landing-$id" || { touch "$EVIDENCE/halt"; fail "$id" land "cannot clear landing record" "$logp-git.log"; exit 1; }
+          fail "$id" land "main cannot fast-forward to $br" "$logp-git.log"
+        else
+          touch "$EVIDENCE/halt"
+          fail "$id" land "Git stopped during landing; main may have changed" "$logp-git.log"
+        fi
+        exit 1
+      }
     (cd "$MAIN" && "$VERIFY" check) >"$logp-check.log" 2>&1 6>&- 7>&- 8>&- \
       || { touch "$EVIDENCE/halt"; fail "$id" land "check failed on main" "$logp-check.log"; exit 1; }
     [ -z "$(git -C "$MAIN" status --porcelain)" ] \

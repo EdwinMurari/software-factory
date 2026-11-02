@@ -219,6 +219,16 @@ kill -TERM "$runner"; wait "$runner" || true
 run
 check "interrupted run resumes directly without rebuilding or repeating review" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/cnt-review-gpt-6.1-sol)\" = 2 ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
 
+echo "== Git killed after fast-forward"
+setup; rm -f "$T/main-checked"
+cat >.git/hooks/post-merge <<'X'
+#!/usr/bin/env bash
+kill -KILL "$PPID"
+X
+chmod +x .git/hooks/post-merge
+run
+check "Git failure after moving main retains recovery and halts" "[ $rc -ne 0 ] && [ -f $T/proj/built-01.txt ] && [ -f $E/landing-01 ] && [ -f $E/halt ] && [ ! -e $T/main-checked ] && [ \"\$(jq -r '.\"01\".reason' $E/stage.json)\" = 'Git stopped during landing; main may have changed' ] && [ \"\$(st 02)\" = ready-for-agent ]"
+
 echo "== interruption during landing"
 setup; rm -f "$T/landing-check" "$T/landing-release"
 sed -i '3i if [ -n "${LAND_BARRIER:-}" ] && [ -n "$landed" ]; then touch "$FAKE_STATE/landing-check"; while [ ! -e "$FAKE_STATE/landing-release" ]; do sleep 0.1; done; fi' .claude/skills/v/verify.sh

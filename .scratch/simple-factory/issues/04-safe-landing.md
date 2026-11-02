@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Main is merged into the ticket branch before verification
 - [ ] A merge conflict goes to the merger and the merge is committed with the check passing

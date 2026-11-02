@@ -2,7 +2,7 @@
 
 Design the outcome with the user. Brainstorm, then use `grill-with-docs`, `to-spec`, and `to-tickets`. Agree the tickets and their order before starting the factory.
 
-On Berry, install `factory` from the permanent main checkout and link that checkout as the `software-factory` skill:
+On Berry, link `factory` from the permanent main checkout:
 
 ```sh
 ln -sfn /srv/appdata/berry/projects/services/software-factory/bin/factory ~/.local/bin/factory

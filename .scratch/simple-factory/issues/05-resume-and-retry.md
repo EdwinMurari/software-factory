@@ -4,7 +4,7 @@
 
 **Blocked by:** 02, 04
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] A rerun after an interruption skips passed stages and does not rebuild
 - [ ] A new commit on the branch makes later stages run again

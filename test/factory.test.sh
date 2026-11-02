@@ -286,6 +286,12 @@ kill -TERM "$runner"; wait "$runner" || true
 check "interruption after status commit halts with worktree retained" "[ -f $E/halt ] && [ \"\$(st 01)\" = done ] && [ -d $T/work/proj/feat/01 ]"
 (cd "$T/proj" && "${F[@]}" retry "$S" 01); run
 check "retry cleans up the completed ticket before continuing" "[ $rc -eq 0 ] && [ ! -d $T/work/proj/feat/01 ] && ! git -C $T/proj show-ref --verify --quiet refs/heads/ticket/feat-01 && [ \"\$(st 02)\" = done ]"
+git -C "$T/proj" worktree add -q -b ticket/feat-01 "$T/work/proj/feat/01" main
+touch "$E/landing-01"
+run
+check "startup finishes cleanup of a completed landing" "[ $rc -eq 0 ] && [ ! -d $T/work/proj/feat/01 ] && [ ! -e $E/landing-01 ] && ! git -C $T/proj show-ref --verify --quiet refs/heads/ticket/feat-01"
+run
+check "completed landing cleanup can be repeated" "[ $rc -eq 0 ] && [ ! -e $E/landing-01 ] && [ \"\$(st 01)\" = done ]"
 
 echo "== heartbeat after a killed factory"
 setup; rm -f "$T/nested-pid" "$T/nested-release" "$T/heartbeat-pid" "$T/heartbeat-release"

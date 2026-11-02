@@ -166,6 +166,46 @@ build() {
   mark_passed "$id" build && stage_end "$id" build || return 1
 }
 
+# The landing record owns recovery until cleanup has completed.
+landing_cleanup() {
+  local id=$1 br; br="$(branch_of "$id")"
+  if [ -d "$WORK/$id" ]; then git -C "$MAIN" worktree remove --force "$WORK/$id" || return 1; fi
+  if git -C "$MAIN" show-ref --verify --quiet "refs/heads/$br"; then
+    git -C "$MAIN" branch -q -d "$br" || return 1
+  fi
+  ticket_clear "$id" || return 1
+  if [ "${2:-}" = normal ]; then stage_end "$id" land || return 1; fi
+  rm -f "$EVIDENCE/landing-$id"
+}
+
+# Events interpret the durable record in one place. A failed landing needs an explicit retry.
+landing_recover() {
+  local event=$1 id=${2:-} state=${3:-}
+  case "$event" in
+    admission)
+      if compgen -G "$EVIDENCE/landing-*" >/dev/null; then touch "$EVIDENCE/halt"; fi ;;
+    retry)
+      if [ -f "$EVIDENCE/landing-$id" ]; then
+        if is_done "$id"; then landing_cleanup "$id" || return 1
+        else rm -f "$EVIDENCE/landing-$id" || return 1; fi
+      fi ;;
+    stopped)
+      [ -f "$EVIDENCE/landing-$id" ] || return 1
+      touch "$EVIDENCE/halt"
+      [ "$(snap_state "$id" 2>/dev/null)" = failed ] || fail "$id" land "$state" ;;
+    startup)
+      [ -f "$EVIDENCE/landing-$id" ] || return 0
+      if [ "$state" = running ]; then
+        landing_recover stopped "$id" "an earlier run ended during landing"
+        if [ -f "$EVIDENCE/run.json" ]; then jq '.status = "stopped" | .halted = true' "$EVIDENCE/run.json" | atomic "$EVIDENCE/run.json"; fi
+        die "$FEATURE is halted after an interrupted landing"
+      fi
+      if is_done "$id" && [ "$state" != failed ]; then
+        landing_cleanup "$id" || die "cannot clean up completed landing $id"
+      fi ;;
+  esac
+}
+
 cmd_retry() {
   [ "$#" -ge 2 ] || die "usage: factory retry <ticket-set> <id>..."
   load_set "$1"; shift
@@ -177,7 +217,7 @@ cmd_retry() {
     [ "$(snap_state "$id")" = failed ] || die "$id is not a failed ticket"
   done
   for id in "$@"; do
-    if ! is_done "$id"; then rm -f "$EVIDENCE/landing-$id" || die "cannot clear landing for $id"; fi
+    landing_recover retry "$id" || die "cannot recover landing for $id"
     ticket_clear "$id" || die "cannot clear failure for $id"
   done
   rm -f "$EVIDENCE/halt" || die "cannot clear halt"
@@ -304,12 +344,9 @@ land() {
       && git -C "$MAIN" commit -q -m "Mark ticket $id done" -- "$(rel_file "$id")" 6>&- 7>&- 8>&- >"$logp-done.log" 2>&1 \
       || { touch "$EVIDENCE/halt"; fail "$id" land "cannot commit done status" "$logp-done.log"; exit 1; }
   ) 6>"$(git -C "$MAIN" rev-parse --path-format=absolute --git-common-dir)/factory-landing.lock" || return 1
-  { git -C "$MAIN" worktree remove --force "$WORK/$id" && git -C "$MAIN" branch -q -d "$br"; } >"$logp-clean.log" 2>&1 6>&- 7>&- 8>&- \
-    || { touch "$EVIDENCE/halt"; fail "$id" land "cannot remove worktree or branch" "$logp-clean.log"; return 1; }
   heartbeat_alive "$id" || { touch "$EVIDENCE/halt"; return 1; }
-  ticket_clear "$id" || { touch "$EVIDENCE/halt"; fail "$id" land "cannot clear the stage snapshot" ""; return 1; }
-  stage_end "$id" land || { touch "$EVIDENCE/halt"; return 1; }
-  rm -f "$EVIDENCE/landing-$id" || { touch "$EVIDENCE/halt"; return 1; }
+  landing_cleanup "$id" normal >"$logp-clean.log" 2>&1 6>&- 7>&- 8>&- \
+    || { touch "$EVIDENCE/halt"; fail "$id" land "cannot clean up completed landing" "$logp-clean.log"; return 1; }
   log "$id landed on main"
 }
 
@@ -324,7 +361,7 @@ ticket_job() {
   # Landing: one ticket of this set at a time, so main cannot move between merge, verification and fast-forward.
   (
     flock -x 7 || exit 1
-    if compgen -G "$EVIDENCE/landing-*" >/dev/null; then touch "$EVIDENCE/halt"; fi
+    landing_recover admission
     [ ! -f "$EVIDENCE/halt" ] || { fail "$id" land "ticket set is halted"; exit 1; }
     merge_main "$id" && verify "$id" && heartbeat_alive "$id" || exit 1
     land "$id"
@@ -407,10 +444,7 @@ stop_job_processes() {
 finish_job() {
   local id=${JOBS[$1]}
   if [ "$2" -ne 0 ] || ! is_done "$id"; then stop_job_processes "$1"; fi
-  if [ "$2" -ne 0 ] && [ -f "$EVIDENCE/landing-$id" ]; then
-    touch "$EVIDENCE/halt"
-    [ "$(snap_state "$id" 2>/dev/null)" = failed ] || fail "$id" land "the ticket stopped during landing"
-  fi
+  if [ "$2" -ne 0 ]; then landing_recover stopped "$id" "the ticket stopped during landing" || true; fi
   unset "JOBS[$1]"
   [ "$2" -eq 0 ] || FAILED=1
   case "$(snap_state "$id" 2>/dev/null)" in
@@ -422,9 +456,7 @@ cleanup() {
   local pid
   for pid in "${!JOBS[@]}"; do
     stop_job_processes "$pid"
-    if [ -f "$EVIDENCE/landing-${JOBS[$pid]}" ]; then
-      touch "$EVIDENCE/halt"
-      fail "${JOBS[$pid]}" land "the factory stopped during landing"
+    if landing_recover stopped "${JOBS[$pid]}" "the factory stopped during landing"; then :
     elif ! is_done "${JOBS[$pid]}" && [ "$(snap_state "${JOBS[$pid]}" 2>/dev/null)" != failed ]; then
       if [ "$INTERRUPTED" -eq 1 ]; then ticket_clear "${JOBS[$pid]}" || fail "${JOBS[$pid]}" unknown "cannot record interruption"
       else fail "${JOBS[$pid]}" unknown "the factory stopped while the ticket ran"; fi
@@ -449,21 +481,9 @@ cmd_run() {
   local c state
   for c in $(ids); do
     state="$(snap_state "$c")" || die "cannot read $EVIDENCE/stage.json"
+    landing_recover startup "$c" "$state"
     if [ "$state" = running ]; then
-      if [ -f "$EVIDENCE/landing-$c" ]; then
-        touch "$EVIDENCE/halt"
-        fail "$c" land "an earlier run ended during landing"
-        if [ -f "$EVIDENCE/run.json" ]; then jq '.status = "stopped" | .halted = true' "$EVIDENCE/run.json" | atomic "$EVIDENCE/run.json"; fi
-        die "$FEATURE is halted after an interrupted landing"
-      fi
       is_done "$c" || fail "$c" unknown "an earlier run ended without recording the outcome"
-    fi
-    if is_done "$c" && [ -f "$EVIDENCE/landing-$c" ] && [ -z "$state" ]; then
-      if [ -d "$WORK/$c" ]; then git -C "$MAIN" worktree remove --force "$WORK/$c" || die "cannot remove completed worktree $c"; fi
-      if git -C "$MAIN" show-ref --verify --quiet "refs/heads/$(branch_of "$c")"; then
-        git -C "$MAIN" branch -q -d "$(branch_of "$c")" || die "cannot remove completed branch $c"
-      fi
-      rm -f "$EVIDENCE/landing-$c" || die "cannot clear completed landing $c"
     fi
   done
   STARTED="$(now)"

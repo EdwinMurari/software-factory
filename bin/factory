@@ -245,7 +245,10 @@ finish_job() {
 cleanup() {
   local pid
   for pid in "${!JOBS[@]}"; do
-    pkill -TERM -P "$pid" 2>/dev/null || true; kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+    kill -TERM -- "-$pid" 2>/dev/null || true
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    while ps -eo pgid=,stat= | awk -v group="$pid" '$1 == group && $2 !~ /^Z/ { found=1 } END { exit !found }'; do sleep 0.05; done
     is_done "${JOBS[$pid]}" || [ "$(snap_state "${JOBS[$pid]}" 2>/dev/null)" = failed ] || fail "${JOBS[$pid]}" unknown "the factory stopped while the ticket ran"
   done
   for pid in "$HEARTBEAT_PID" "$TICK"; do
@@ -272,6 +275,7 @@ cmd_run() {
   STARTED="$(now)"
   HEARTBEAT_PID=""; TICK=""; FAILED=0
   declare -gA JOBS=()
+  set -m
   trap cleanup EXIT
   trap 'exit 143' TERM INT HUP
   run_state running

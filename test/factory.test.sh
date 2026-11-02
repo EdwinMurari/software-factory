@@ -8,6 +8,10 @@ mkdir -p "$T/bin" "$T/projects"
 cat >"$T/bin/claude" <<'X'
 #!/usr/bin/env bash
 p="$(cat)"; echo "claude $*" >>"$FAKE_STATE/cli.log"
+if [ -n "${NESTED:-}" ] && [[ "$p" = *"Implement the ticket"* ]]; then
+  bash -c 'trap "" TERM; echo "$BASHPID" >"$FAKE_STATE/nested-pid"; while [ ! -e "$FAKE_STATE/nested-release" ]; do sleep 0.1; done; touch "$FAKE_STATE/nested-escaped"' &
+  wait
+fi
 if [ -n "${BARRIER:-}" ] && [[ "$p" = *"Implement the ticket"* ]]; then
   touch "$FAKE_STATE/started-$(basename "$PWD")"
   for _ in $(seq 300); do [ -e "$FAKE_STATE/release" ] && break; sleep 0.1; done
@@ -28,6 +32,11 @@ while [ $# -gt 0 ]; do case "$1" in -C) dir=$2; shift ;; -o) out=$2; shift ;; es
 p="$(cat)"
 case "$p" in *"Implement the ticket"*) cd "$dir" && echo built >"built-$(basename "$PWD").txt" && git add -A && git commit -qm Build ;; esac
 echo ok >"$out"
+X
+cat >"$T/bin/sleep" <<'X'
+#!/usr/bin/env bash
+if [ -n "${MEM_ACK_FILE:-}" ] && [ "$1" = 7 ]; then touch "$MEM_ACK_FILE"; fi
+exec /usr/bin/sleep "$@"
 X
 # mv shim: HBFAIL=always fails every heartbeat write; trip fails after hbtrip exists and touches hbfailed; HBFAIL=later fails every one after the first.
 cat >"$T/bin/mv" <<'X'
@@ -62,7 +71,7 @@ setup() {
 }
 st() { grep -m1 Status "$T/proj/.scratch/feat/issues/$1-"*.md | sed 's/.*:\** *//'; }
 export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T/projects" FAKE_STATE="$T" HEARTBEAT_SECS=1
-unset IMPLEMENTER REVIEWERS MERGER
+unset IMPLEMENTER REVIEWERS MERGER MEMINFO MEM_MIN_KIB MEM_POLL_SECS MEM_ACK_FILE
 F=(bash "$SRC"); S=.scratch/feat; E="$T/proj/.scratch/feat/factory"
 ok=1; check() { if eval "$2"; then echo "  ok: $1"; else echo "  FAIL: $1"; ok=0; fi; }
 run() { (cd "$T/proj" && "${F[@]}" run "${1:-$S}") >"$T/run.log" 2>&1; rc=$?; }
@@ -89,20 +98,21 @@ setup; sed -i 's/Blocked by:\*\* 01/Blocked by:** None/' .scratch/feat/issues/02
 printf '# 04: fourth\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/04-x.md
 git add -A; git commit -qm parallel
 rm -f "$T"/started-* "$T/release"
-(cd "$T/proj" && BARRIER=1 "${F[@]}" run "$S") >"$T/parallel.log" 2>&1 & runner=$!
+printf 'MemAvailable: 8388608 kB\n' >"$T/high-meminfo"
+(cd "$T/proj" && BARRIER=1 MEMINFO="$T/high-meminfo" MEM_MIN_KIB=2097152 "${F[@]}" run "$S") >"$T/parallel.log" 2>&1 & runner=$!
 for _ in $(seq 100); do [ -e "$T/started-01" ] && [ -e "$T/started-02" ] && break; sleep 0.1; done
 (cd "$T/proj" && "${F[@]}" status "$S") >"$T/status.log" 2>&1; status_rc=$?
 check "two tickets run and a third waits" "[ -e $T/started-01 ] && [ -e $T/started-02 ] && [ ! -e $T/started-04 ]"
 check "status shows running, ready and not for agent" "[ $status_rc -eq 3 ] && grep -q '01 .*running:' $T/status.log && grep -q '04 .*ready' $T/status.log && grep -q '03 .*not for agent' $T/status.log"
 touch "$T/release"; wait "$runner" || true
 
-setup; rm -f "$T"/started-* "$T/release"; printf 'MemAvailable: 0 kB\n' >"$T/meminfo"
+setup; rm -f "$T"/started-* "$T/release"; printf 'MemAvailable: 0 kB\n' >"$T/meminfo"; rm -f "$T/mem-checked"
 sed -i 's/Blocked by:\*\* 01/Blocked by:** None/' .scratch/feat/issues/02-u.md
 git add -A; git commit -qm memory
-(cd "$T/proj" && BARRIER=1 MEMINFO="$T/meminfo" MEM_POLL_SECS=1 "${F[@]}" run "$S") >"$T/memory.log" 2>&1 & runner=$!
+(cd "$T/proj" && BARRIER=1 MEMINFO="$T/meminfo" MEM_MIN_KIB=2097152 MEM_ACK_FILE="$T/mem-checked" MEM_POLL_SECS=7 "${F[@]}" run "$S") >"$T/memory.log" 2>&1 & runner=$!
 for _ in $(seq 100); do [ -e "$T/started-01" ] && break; sleep 0.1; done
-sleep 2
-check "low memory permits one ticket and delays the next" "[ -e $T/started-01 ] && [ ! -e $T/started-02 ]"
+for _ in $(seq 100); do [ -e "$T/mem-checked" ] && break; sleep 0.1; done
+check "low memory permits one ticket and delays the next" "[ -e $T/mem-checked ] && [ -e $T/started-01 ] && [ ! -e $T/started-02 ]"
 touch "$T/release"; wait "$runner" || true
 check "delayed ticket starts once no ticket runs" "[ -e $T/started-02 ]"
 
@@ -115,6 +125,17 @@ check "failed ticket does not restart on a later run" "[ \"\$(st 01)\" = ready-f
 setup; mkdir -p "$E"; echo '*' >"$E/.gitignore"; printf '{"01":{"state":"running","stage":"build","round":0}}\n' >"$E/stage.json"
 run
 check "an unrecorded earlier exit fails without restarting" "[ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ] && [ \"\$(st 02)\" = ready-for-agent ]"
+
+echo "== interrupted ticket cleanup"
+setup; rm -f "$T/nested-pid" "$T/nested-release" "$T/nested-escaped"
+(cd "$T/proj" && NESTED=1 exec "${F[@]}" run "$S") >"$T/interrupted.log" 2>&1 & runner=$!
+for _ in $(seq 100); do [ -s "$T/nested-pid" ] && break; sleep 0.1; done
+nested_pid="$(cat "$T/nested-pid" 2>/dev/null)"
+kill -TERM "$runner"; wait "$runner" || true
+nested_state="$(ps -o stat= -p "${nested_pid:-0}" 2>/dev/null || true)"
+touch "$T/nested-release"
+check "stopping the factory terminates nested implementers before recording stopped" "[ -n '$nested_pid' ] && { [ -z '$nested_state' ] || [[ '$nested_state' = Z* ]]; } && [ \"\$(jq -r .status $E/run.json)\" = stopped ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
+[ -z "$nested_pid" ] || kill -KILL "$nested_pid" 2>/dev/null || true
 
 echo "== heartbeat failures"
 unset FAKE

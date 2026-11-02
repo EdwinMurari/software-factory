@@ -4,7 +4,7 @@
 
 **Blocked by:** 03, 05
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] The skill and README describe only the new flow and hold no quality, testing or review rules
 - [ ] The old runner, its tests, deploy scripts and references are gone, and so is the orchestrator script (`scripts/orchestrate.sh`)

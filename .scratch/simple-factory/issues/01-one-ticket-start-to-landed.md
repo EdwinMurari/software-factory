@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] `factory run .scratch/<feature>` lands a single ready ticket on `main` and sets its `Status:` line to `done`
 - [ ] Preflight refuses each wrong precondition with a clear message, including a missing `.factory.env` or verify skill

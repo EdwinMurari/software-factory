@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Both loops run in order and pass after a fix
 - [ ] A reviewer that changes HEAD or the worktree fails the ticket

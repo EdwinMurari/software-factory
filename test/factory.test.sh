@@ -154,6 +154,9 @@ check "findings after 5 rounds fail the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\
 setup; REVIEWERS="codex:m1 codex:m2" RV="review/m2/1=FINDINGS" run
 check "several reviewers: one with findings makes the round not clean; fixer gets both reviews" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && grep -q FINDING-m2-review-r1 $T/fixer.in && grep -q 'no findings' $T/fixer.in && [ \"\$(grep -c '^codex' $T/cli.log)\" = 6 ]"
 
+setup; REVIEWERS="codex:m1 codex:m2" RV="review/m1/1=FINDINGS review/m2/1=FINDINGS" run
+check "several reviewers: fixer receives findings from each reviewer" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && grep -q FINDING-m1-review-r1 $T/fixer.in && grep -q FINDING-m2-review-r1 $T/fixer.in"
+
 echo "== role override uses codex"
 setup; IMPLEMENTER=codex:gpt-x:low run
 check "codex ran with model and effort" "grep -q 'codex.*-m gpt-x.*model_reasoning_effort=\"low\"' $T/cli.log && [ \"\$(st 01)\" = done ]"

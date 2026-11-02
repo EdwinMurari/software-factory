@@ -28,3 +28,5 @@ A real instance is a real factory run on a throwaway project. It never uses real
 6. Delete the temporary folders. Keep `$D`.
 
 Report the evidence folder path in your final message.
+
+For review-loop changes, run separate real instances for both loops passing after fixes, a reviewer changing HEAD or the worktree, a missing verdict, findings in round five, and multiple reviewers with findings. Capture the running stage snapshot, the round outcomes in the timeline, and the reviews supplied to the fixer. Verify the failed cases leave the ticket unlanded.

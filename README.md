@@ -2,7 +2,13 @@
 
 Design the outcome with the user. Brainstorm, then use `grill-with-docs`, `to-spec`, and `to-tickets`. Agree the tickets and their order before starting the factory.
 
-On Berry, link `factory` to `bin/factory` in this repository and link this repository as the `software-factory` skill. The project's main checkout needs a `.factory.env` file naming its verify skill folder:
+On Berry, install `factory` from the permanent main checkout and link that checkout as the `software-factory` skill:
+
+```sh
+ln -sfn /srv/appdata/berry/projects/services/software-factory/bin/factory ~/.local/bin/factory
+```
+
+The project's main checkout needs a `.factory.env` file naming its verify skill folder:
 
 ```sh
 VERIFY_SKILL=.claude/skills/verify-project

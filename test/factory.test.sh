@@ -65,7 +65,7 @@ setup() {
   printf '# 02: u\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/02-u.md
   printf '# 03: v\n\n**Blocked by:** None\n\n**Status:** needs-triage\n' >.scratch/feat/issues/03-v.md
   printf '# verify\n' >.claude/skills/v/SKILL.md
-  printf '#!/usr/bin/env bash\nlanded=; git merge-base --is-ancestor HEAD main 2>/dev/null && [ "$(git rev-parse --abbrev-ref HEAD)" != main ] && landed=1\ncase "$1" in check) [ -z "${CHECKDIRT:-}" ] || touch late; [ -z "${MAINDIRT:-}" ] || [ -z "$landed" ] || touch late; [ -z "${TRIPHB:-}" ] || [ -z "$landed" ] || { touch "$FAKE_STATE/hbtrip"; for _ in $(seq 100); do [ -e "$FAKE_STATE/hbfailed" ] && break; sleep 0.1; done; }; [ ! -f bad ] ;; test) true ;; esac\n' >.claude/skills/v/verify.sh
+  printf '#!/usr/bin/env bash\nlanded=; [ "$(git rev-parse --abbrev-ref HEAD)" = main ] && landed=1\ncase "$1" in check) [ -z "$landed" ] || touch "$FAKE_STATE/main-checked"; [ -z "${CHECKDIRT:-}" ] || touch late; [ -z "${MAINDIRT:-}" ] || [ -z "$landed" ] || touch late; [ -z "${TRIPHB:-}" ] || [ -z "$landed" ] || { touch "$FAKE_STATE/hbtrip"; for _ in $(seq 100); do [ -e "$FAKE_STATE/hbfailed" ] && break; sleep 0.1; done; }; [ ! -f bad ] ;; test) true ;; esac\n' >.claude/skills/v/verify.sh
   chmod +x .claude/skills/v/verify.sh
   [ "${1:-}" = no-env ] || echo 'VERIFY_SKILL=.claude/skills/v' >.factory.env
   [ "${1:-}" = no-skill ] && rm -r .claude
@@ -79,12 +79,13 @@ ok=1; check() { if eval "$2"; then echo "  ok: $1"; else echo "  FAIL: $1"; ok=0
 run() { (cd "$T/proj" && "${F[@]}" run "${1:-$S}") >"$T/run.log" 2>&1; rc=$?; }
 
 echo "== happy path"
-unset FAKE; setup; run
+unset FAKE; setup; rm -f "$T/main-checked"; run
 check "exit 0" "[ $rc -eq 0 ]"
 check "01 done" "[ \"\$(st 01)\" = done ]"
 check "02 left (one ticket per run)" "[ \"\$(st 02)\" = ready-for-agent ]"
 check "03 untouched" "[ \"\$(st 03)\" = needs-triage ]"
 check "main has the build commit, then a commit that only changes the ticket status" "[ \$(git -C $T/proj rev-list --count main) -ge 3 ] && [ \"\$(git -C $T/proj show -1 --name-only --format=)\" = \"$S/issues/\$(basename \$(ls $T/proj/$S/issues/01-*.md))\" ]"
+check "post-landing check runs in main checkout" "[ -f $T/main-checked ]"
 check "main clean" "[ -z \"\$(git -C $T/proj status --porcelain)\" ]"
 check "worktree and branch removed" "[ -z \"\$(git -C $T/proj branch --list 'ticket/*')\" ] && [ \$(git -C $T/proj worktree list | wc -l) = 1 ] && [ ! -d $T/work/proj/feat/01 ]"
 check "evidence ignored by git" "[ -d $E ] && git -C $T/proj check-ignore -q $S/factory/run.json"
@@ -181,27 +182,19 @@ sed -i '3i if [ -n "${TWOSETS:-}" ] && [ -n "$landed" ]; then touch "$FAKE_STATE
 git add -A; git commit -qm other
 (SET_NAME=feat FAKE=twosets TWOSETS=1 "${F[@]}" run .scratch/feat >"$T/feat.log" 2>&1; echo $? >"$T/feat.rc") & p1=$!
 (SET_NAME=other FAKE=twosets TWOSETS=1 "${F[@]}" run .scratch/other >"$T/other.log" 2>&1; echo $? >"$T/other.rc") & p2=$!
-for _ in $(seq 400); do [ -e "$T/main-check" ] && { [ -e "$T/feat.rc" ] || [ -e "$T/other.rc" ]; } && break; sleep 0.05; done
-check "the competing verified landing finishes while the winner checks" "[ -e $T/main-check ] && [ -e $T/verified-feat ] && [ -e $T/verified-other ] && { [ -e $T/feat.rc ] || [ -e $T/other.rc ]; }"
+for _ in $(seq 400); do [ -e "$T/main-check" ] && break; sleep 0.05; done
+checked_head="$(git -C "$T/proj" rev-parse main)"
+for _ in $(seq 400); do
+  [ "$(jq -r '."01".stage // empty' "$E/stage.json" 2>/dev/null)" = land ] && \
+    [ "$(jq -r '."01".stage // empty' "$T/proj/.scratch/other/factory/stage.json" 2>/dev/null)" = land ] && break
+  sleep 0.05
+done
+check "both verified sets reach landing while the main check holds the checkout" "[ -e $T/main-check ] && [ -e $T/verified-feat ] && [ -e $T/verified-other ] && [ \"\$(jq -r '.\"01\".stage' $E/stage.json)\" = land ] && [ \"\$(jq -r '.\"01\".stage' $T/proj/.scratch/other/factory/stage.json)\" = land ] && [ ! -e $T/feat.rc ] && [ ! -e $T/other.rc ] && [ \"\$(git -C $T/proj rev-parse main)\" = $checked_head ]"
 touch "$T/release-main"; wait "$p1"; wait "$p2"
 check "one set lands and the other fails safely" "{ [ \"\$(cat $T/feat.rc)\" = 0 ] && [ \"\$(cat $T/other.rc)\" != 0 ]; } || { [ \"\$(cat $T/other.rc)\" = 0 ] && [ \"\$(cat $T/feat.rc)\" != 0 ]; }"
 check "winner is done and loser keeps its branch" "{ [ \"\$(cat $T/feat.rc)\" = 0 ] && [ \"\$(st 01)\" = done ] && grep -q 'Status:\*\* ready-for-agent' $T/proj/.scratch/other/issues/01-o.md && git -C $T/proj show-ref --verify --quiet refs/heads/ticket/other-01; } || { [ \"\$(cat $T/other.rc)\" = 0 ] && grep -q 'Status:\*\* done' $T/proj/.scratch/other/issues/01-o.md && [ \"\$(st 01)\" = ready-for-agent ] && git -C $T/proj show-ref --verify --quiet refs/heads/ticket/feat-01; }"
 check "loser reports the changed main race" "{ [ \"\$(cat $T/feat.rc)\" != 0 ] && [ \"\$(jq -r '.\"01\".reason' $E/stage.json)\" = 'main changed after verification' ]; } || { [ \"\$(cat $T/other.rc)\" != 0 ] && [ \"\$(jq -r '.\"01\".reason' $T/proj/.scratch/other/factory/stage.json)\" = 'main changed after verification' ]; }"
 check "main stays clean and neither set halts" "[ -z \"\$(git -C $T/proj status --porcelain)\" ] && [ ! -e $E/halt ] && [ ! -e $T/proj/.scratch/other/factory/halt ]"
-
-echo "== independent landing during a check"
-setup; rm -f "$T/main-check" "$T/release-main" "$T/feat.rc" "$T/other.rc"
-mkdir -p .scratch/other/issues; echo spec >.scratch/other/spec.md
-printf '# 01: o\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/other/issues/01-o.md
-sed -i '3i if [ "${HOLD_CHECK:-}" = 1 ] && [ -n "$landed" ]; then touch "$FAKE_STATE/main-check"; while [ ! -e "$FAKE_STATE/release-main" ]; do sleep 0.05; done; fi' .claude/skills/v/verify.sh
-git add -A; git commit -qm other
-(SET_NAME=feat HOLD_CHECK=1 "${F[@]}" run .scratch/feat >"$T/feat.log" 2>&1; echo $? >"$T/feat.rc") & p1=$!
-for _ in $(seq 400); do [ -e "$T/main-check" ] && break; sleep 0.05; done
-(SET_NAME=other "${F[@]}" run .scratch/other >"$T/other.log" 2>&1; echo $? >"$T/other.rc") & p2=$!
-for _ in $(seq 400); do [ -e "$T/other.rc" ] && break; sleep 0.05; done
-check "another set completes while the first check is held" "[ -e $T/main-check ] && [ -e $T/other.rc ] && [ \"\$(cat $T/other.rc)\" = 0 ] && [ ! -e $T/feat.rc ]"
-touch "$T/release-main"; wait "$p1"; wait "$p2"
-check "both ticket statuses are committed on clean main" "[ \"\$(cat $T/feat.rc)\" = 0 ] && [ \"\$(st 01)\" = done ] && grep -q 'Status:\*\* done' $T/proj/.scratch/other/issues/01-o.md && [ -z \"\$(git -C $T/proj status --porcelain)\" ]"
 
 echo "== preflight"
 setup no-env; run; check "no .factory.env refused" "[ $rc -ne 0 ] && grep -q create-verification-skill $T/run.log"

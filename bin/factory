@@ -157,19 +157,16 @@ land() {
       || { fail "$id" land "main changed after verification"; exit 1; }
     git -C "$MAIN" merge -q --ff-only "$br" >"$logp-git.log" 2>&1 7>&- 8>&- 9>&- \
       || { fail "$id" land "main cannot fast-forward to $br" "$logp-git.log"; exit 1; }
+    (cd "$MAIN" && "$VERIFY" check) >"$logp-check.log" 2>&1 7>&- 8>&- 9>&- \
+      || { touch "$EVIDENCE/halt"; fail "$id" land "check failed on main" "$logp-check.log"; exit 1; }
+    [ -z "$(git -C "$MAIN" status --porcelain)" ] \
+      || { touch "$EVIDENCE/halt"; fail "$id" land "the check left uncommitted or untracked files in main" "$logp-check.log"; exit 1; }
+    heartbeat_alive "$id" || { touch "$EVIDENCE/halt"; exit 1; }
+    local f; f="$(file_of "$id")"
+    sed -i -E '0,/^(\**[Ss]tatus:\**[[:space:]]*).*/s//\1done/' "$f" \
+      && git -C "$MAIN" commit -q -m "Mark ticket $id done" -- "$(rel_file "$id")" 7>&- 8>&- 9>&- >"$logp-done.log" 2>&1 \
+      || { touch "$EVIDENCE/halt"; fail "$id" land "cannot commit done status" "$logp-done.log"; exit 1; }
   ) 7>"$(git -C "$MAIN" rev-parse --path-format=absolute --git-common-dir)/factory-landing.lock" || return 1
-  # Check the published commit in its unchanged worktree while other sets can advance main.
-  (cd "$WORK/$id" && "$VERIFY" check) >"$logp-check.log" 2>&1 7>&- 8>&- 9>&- \
-    || { touch "$EVIDENCE/halt"; fail "$id" land "check failed on main" "$logp-check.log"; return 1; }
-  [ -z "$(git -C "$WORK/$id" status --porcelain)" ] \
-    || { touch "$EVIDENCE/halt"; fail "$id" land "the check left uncommitted or untracked files in the landing worktree" "$logp-check.log"; return 1; }
-  # From here main already holds the ticket. Any failure halts the set, so nothing lands on a half-finished main.
-  heartbeat_alive "$id" || { touch "$EVIDENCE/halt"; return 1; }
-  local f; f="$(file_of "$id")"
-  ( flock -x 7 && sed -i -E '0,/^(\**[Ss]tatus:\**[[:space:]]*).*/s//\1done/' "$f" \
-      && git -C "$MAIN" commit -q -m "Mark ticket $id done" -- "$(rel_file "$id")" 7>&- 8>&- 9>&-
-  ) 7>"$(git -C "$MAIN" rev-parse --path-format=absolute --git-common-dir)/factory-landing.lock" >"$logp-done.log" 2>&1 \
-    || { touch "$EVIDENCE/halt"; fail "$id" land "cannot commit done status" "$logp-done.log"; return 1; }
   { git -C "$MAIN" worktree remove --force "$WORK/$id" && git -C "$MAIN" branch -q -d "$br"; } >"$logp-clean.log" 2>&1 7>&- 8>&- 9>&- \
     || { touch "$EVIDENCE/halt"; fail "$id" land "cannot remove worktree or branch" "$logp-clean.log"; return 1; }
   heartbeat_alive "$id" || { touch "$EVIDENCE/halt"; return 1; }

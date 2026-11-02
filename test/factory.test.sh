@@ -20,6 +20,7 @@ fi
 case "${FAKE:-}" in nocommit) echo noop; exit 0 ;; dirty) echo x >stray; exit 0 ;; crash) exit 3 ;; esac
 case "$p" in
   *"Implement the ticket"*) echo built >"built-$(basename "$PWD").txt"; [ "${FAKE:-}" = badcheck ] && touch bad; [ "${FAKE:-}" = breakverify ] && printf '#!/usr/bin/env bash\\nexit 1\\n' >"${BREAKPATH:-verify.sh}"; git add -A; git commit -qm Build ;;
+  *"Fix every finding"*) printf '%s\n' "$p" | grep -oE '/[^ ]*-r[0-9]+-[0-9]+\.md' | xargs cat >>"$FAKE_STATE/fixer.in"; [ "${NO_FIX_COMMIT:-}" = 1 ] || { echo fix >>"built-$(basename "$PWD").txt"; git add -A; git commit -qm Fix; } ;;
   *"Prove the ticket"*) ;;
   *) echo "unexpected prompt" >&2; exit 1 ;;
 esac
@@ -28,10 +29,32 @@ X
 cat >"$T/bin/codex" <<'X'
 #!/usr/bin/env bash
 echo "codex $*" >>"$FAKE_STATE/cli.log"
-while [ $# -gt 0 ]; do case "$1" in -C) dir=$2; shift ;; -o) out=$2; shift ;; esac; shift; done
+while [ $# -gt 0 ]; do case "$1" in -C) dir=$2; shift ;; -o) out=$2; shift ;; -m) model=$2; shift ;; esac; shift; done
 p="$(cat)"
 case "$p" in *"Implement the ticket"*) cd "$dir" && echo built >"built-$(basename "$PWD").txt" && git add -A && git commit -qm Build ;; esac
-echo ok >"$out"
+case "$p" in
+  *"Use the code-review skill"*) skill=review ;;
+  *"Use the thermo-nuclear-code-quality-review skill"*) skill=quality ;;
+  *) echo ok >"$out"; exit 0 ;;
+esac
+# Review: RV is a list of KEY=ACTION, KEY = skill/model/round. Default CLEAN. Actions: CLEAN FINDINGS NOVERDICT EDIT COMMIT.
+n=$(( $(cat "$FAKE_STATE/cnt-$skill-$model" 2>/dev/null || echo 0) + 1 )); echo $n >"$FAKE_STATE/cnt-$skill-$model"
+act=CLEAN; for r in ${RV:-}; do [ "${r%%=*}" = "$skill/$model/$n" ] && act=${r#*=}; done
+cp "$FAKE_EVID/stage.json" "$FAKE_STATE/snap-$skill-$n-$model" 2>/dev/null
+case "$act" in
+  EDIT) echo x >"$dir/stray" ;;
+  COMMIT) (cd "$dir" && echo y >c.txt && git add -A && git commit -qm Sneaky) ;;
+  SWITCH) git -C "$dir" switch -qc alternate ;;
+  DETACH) git -C "$dir" switch -q --detach ;;
+  CRASH) echo 'reviewer diagnostic' >&2; exit 1 ;;
+esac
+case "$act" in
+  NOVERDICT) echo "looks fine" >"$out" ;;
+  EXTRA) printf 'VERDICT: CLEAN\nmore text\n' >"$out" ;;
+  DUPLICATE) printf 'VERDICT: CLEAN\nVERDICT: CLEAN\n' >"$out" ;;
+  FINDINGS|EDIT|COMMIT) printf 'FINDING-%s-%s-r%s\nVERDICT: FINDINGS\n' "$model" "$skill" "$n" >"$out" ;;
+  *) printf 'no findings\nVERDICT: CLEAN\n' >"$out" ;;
+esac
 X
 cat >"$T/bin/sleep" <<'X'
 #!/usr/bin/env bash
@@ -55,7 +78,7 @@ chmod +x "$T/bin/"*
 
 # setup [no-env|no-skill]: a main checkout with a ticket set and a fake verify skill.
 setup() {
-  rm -rf "$T/proj" "$T/work" "$T/cli.log"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
+  rm -rf "$T/proj" "$T/work" "$T/cli.log" "$T"/cnt-* "$T"/snap-* "$T/fixer.in"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
   git init -q -b main; git config user.email t@t; git config user.name t
   mkdir -p .scratch/feat/issues .claude/skills/v
   echo spec >.scratch/feat/spec.md
@@ -70,6 +93,7 @@ setup() {
   git add -A; git commit -qm init
 }
 st() { grep -m1 Status "$T/proj/.scratch/feat/issues/$1-"*.md | sed 's/.*:\** *//'; }
+export FAKE_EVID="$T/proj/.scratch/feat/factory"
 export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T/projects" FAKE_STATE="$T" HEARTBEAT_SECS=1
 unset IMPLEMENTER REVIEWERS MERGER MEMINFO MEM_MIN_KIB MEM_POLL_SECS MEM_ACK_FILE
 F=(bash "$SRC"); S=.scratch/feat; E="$T/proj/.scratch/feat/factory"
@@ -169,6 +193,38 @@ setup; git rm -q -r --cached .claude >/dev/null; mv .claude/skills/v/verify.sh v
 echo "VERIFY_SKILL=$T/proj" >.factory.env; git add -A; git commit -qm rootskill
 FAKE=breakverify run; unset FAKE
 check "root skill: a branch that breaks verify.sh never reaches main" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \$(git -C $T/proj rev-list --count main) = 2 ]"
+
+echo "== review loops"
+M=gpt-6.1-sol
+setup; RV="review/$M/1=FINDINGS quality/$M/1=FINDINGS" run
+check "both loops pass after a fix, in order, then the ticket lands" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Fix$') = 2 ]"
+check "timeline: 01 review rounds 1-2 before quality rounds 1-2 before verify" "[ \"\$(jq -rs 'map(select(.ticket == \"01\" and .outcome != \"started\") | .stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'build:0:passed review:1:findings review:2:clean quality:1:findings quality:2:clean verify:0:passed land:0:passed' ]"
+check "snapshot showed the loop and round while reviewing" "[ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $T/snap-review-1-$M)\" = runningreview1 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-review-2-$M)\" = review2 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-quality-2-$M)\" = quality2 ]"
+setup; RV="review/$M/1=EDIT" run
+check "reviewer that edits the worktree fails the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $E/stage.json)\" = failedreview1 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'changed HEAD or the worktree'"
+setup; RV="quality/$M/1=COMMIT" run
+check "reviewer that changes HEAD fails the ticket in the quality loop" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + .stage' $E/stage.json)\" = failedquality ]"
+for action in SWITCH DETACH; do
+  setup; RV="review/$M/1=$action" run
+  check "reviewer $action at the same commit fails before landing" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'changed HEAD or the worktree'"
+done
+setup; REVIEWERS="codex:m1 codex:m2" RV="review/m2/1=CRASH" run
+check "second reviewer's crash names its diagnostic log" "[ $rc -ne 0 ] && [ \"\$(jq -r '.\"01\".log' $E/stage.json)\" = $E/logs/01-review-r1-2.log ] && grep -q 'reviewer diagnostic' \"\$(jq -r '.\"01\".log' $E/stage.json)\""
+setup; RV="review/$M/1=NOVERDICT" run
+check "missing verdict fails the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && jq -r '.\"01\".reason' $E/stage.json | grep -q VERDICT && [ -s \"\$(jq -r '.\"01\".log' $E/stage.json)\" ]"
+for action in EXTRA DUPLICATE; do
+  setup; RV="review/$M/1=$action" run
+  check "$action verdict fails the ticket" "[ $rc -ne 0 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q VERDICT"
+done
+setup; RV="review/$M/1=FINDINGS" NO_FIX_COMMIT=1 run
+check "fixer must commit its changes" "[ $rc -ne 0 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'fixer made no commit'"
+setup; RV="review/$M/1=FINDINGS review/$M/2=FINDINGS review/$M/3=FINDINGS review/$M/4=FINDINGS review/$M/5=FINDINGS" run
+check "findings after 5 rounds fail the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + (.round|tostring)' $E/stage.json)\" = failed5 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q '5 rounds' && [ \$(git -C $T/proj log --all --format=%s | grep -c '^Fix$') = 4 ]"
+setup; REVIEWERS="codex:m1 codex:m2" RV="review/m2/1=FINDINGS" run
+check "several reviewers: one with findings makes the round not clean; fixer gets both reviews" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && grep -q FINDING-m2-review-r1 $T/fixer.in && grep -q 'no findings' $T/fixer.in && [ \"\$(grep -c '^codex.* -C [^ ]*/01 ' $T/cli.log)\" = 6 ]"
+
+setup; REVIEWERS="codex:m1 codex:m2" RV="review/m1/1=FINDINGS review/m2/1=FINDINGS" run
+check "several reviewers: fixer receives findings from each reviewer" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && grep -q FINDING-m1-review-r1 $T/fixer.in && grep -q FINDING-m2-review-r1 $T/fixer.in"
 
 echo "== role override uses codex"
 setup; IMPLEMENTER=codex:gpt-x:low run

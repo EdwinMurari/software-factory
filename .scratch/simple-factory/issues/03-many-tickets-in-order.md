@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Tickets with any status other than `ready-for-agent` are never built
 - [ ] Blockers order the work; dependents of a failed ticket stay blocked

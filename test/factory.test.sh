@@ -301,6 +301,9 @@ setup; FAKE=verifyfail run
 check "failed verification leaves main and ticket untouched" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\".stage' $E/stage.json)\" = verify ] && [ ! -f $E/halt ]"
 setup; FAKE=race run
 check "lost fast-forward race retains branch without halting set" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ -f $T/proj/race.txt ] && git -C $T/proj show-ref --verify --quiet refs/heads/ticket/feat-01 && [ ! -f $E/halt ]"
+(cd "$T/proj" && "${F[@]}" retry "$S" 01); retry_rc=$?
+unset FAKE; run
+check "retry reuses the ticket branch and lands after the race" "[ $retry_rc -eq 0 ] && [ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ -f $T/proj/race.txt ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
 setup; sed -i 's/\[ ! -f bad \]/[ ! -f bad ] \&\& { [ -z "${MAINFAIL:-}" ] || [ -z "$landed" ]; }/' .claude/skills/v/verify.sh; git add -A; git commit -qm mainfail
 MAINFAIL=1 run
 check "failed check on main halts subsequent runs" "[ $rc -ne 0 ] && [ -f $E/halt ] && [ \"\$(st 01)\" = ready-for-agent ]"

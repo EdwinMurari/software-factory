@@ -127,11 +127,32 @@ commits_ahead() { git -C "$MAIN" rev-list --count "main..$(branch_of "$1")"; }
 build() {
   local id=$1 wt="$WORK/$1" br logp="$EVIDENCE/logs/$1-worktree.log"; br="$(branch_of "$1")"
   stage_start "$id" build || return 1
-  git -C "$MAIN" worktree add -q -b "$br" "$wt" main >"$logp" 2>&1 6>&- 7>&- 8>&- \
-    || { fail "$id" build "cannot create worktree $wt on $br" "$logp"; return 1; }
+  if [ -d "$wt" ]; then
+    [ "$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null)" = "$wt" ] && [ "$(git -C "$wt" symbolic-ref --short HEAD 2>/dev/null)" = "$br" ] \
+      || { fail "$id" build "worktree $wt is not on $br" "$logp"; return 1; }
+    settled "$id" build "$EVIDENCE/logs/$id-build" 0 || return 1
+    if [ "$(commits_ahead "$id")" -gt 0 ]; then stage_end "$id" build; return; fi
+  else
+    git -C "$MAIN" worktree add -q -b "$br" "$wt" main >"$logp" 2>&1 6>&- 7>&- 8>&- \
+      || { fail "$id" build "cannot create worktree $wt on $br" "$logp"; return 1; }
+  fi
   write_step "$id" build "Implement the ticket in full." || return 1
   [ "$(commits_ahead "$id")" -gt 0 ] || { fail "$id" build "no commits on $br" "$EVIDENCE/logs/$id-build.log"; return 1; }
   stage_end "$id" build || return 1
+}
+
+cmd_retry() {
+  [ "$#" -ge 2 ] || die "usage: factory retry <ticket-set> <id>..."
+  load_set "$1"; shift
+  [ -d "$EVIDENCE" ] || die "$FEATURE has no factory evidence"
+  exec 8>"$EVIDENCE/run.lock"
+  flock -n 8 || die "$FEATURE already has a run in progress"
+  local id
+  for id in "$@"; do
+    [ "$(snap_state "$id")" = failed ] || die "$id is not a failed ticket"
+  done
+  for id in "$@"; do ticket_clear "$id" || die "cannot clear failure for $id"; done
+  rm -f "$EVIDENCE/halt"
 }
 
 # review_round ID STAGE SKILL ROUND: fresh read-only reviewers in parallel. Returns 0 clean, 2 findings, 1 failed.
@@ -453,5 +474,6 @@ cmd_status() {
 case "${1:-}" in
   run) shift; cmd_run "$@" ;;
   status) shift; cmd_status "$@" ;;
-  *) echo "usage: factory run|status <ticket-set>" >&2; exit 2 ;;
+  retry) shift; cmd_retry "$@" ;;
+  *) echo "usage: factory run|status|retry <ticket-set>" >&2; exit 2 ;;
 esac

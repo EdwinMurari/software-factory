@@ -54,6 +54,7 @@ setup() {
 }
 st() { /usr/bin/grep -m1 Status "$1" | sed 's/.*:\** *//'; }
 export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" VIEWER_MAIN="$T/viewer" FAKE_STATE="$T"
+unset IMPLEMENTER REVIEWERS MERGER
 O="$T/sf/scripts/orchestrate.sh"
 ok=1; check() { if eval "$2"; then echo "  ok: $1"; else echo "  FAIL: $1"; ok=0; fi; }
 

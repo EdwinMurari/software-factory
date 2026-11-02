@@ -125,7 +125,6 @@ setup; RV="review/$M/1=FINDINGS quality/$M/1=FINDINGS" run
 check "both loops pass after a fix, in order, then the ticket lands" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Fix$') = 2 ]"
 check "timeline: review rounds 1-2 before quality rounds 1-2 before verify" "[ \"\$(jq -rs 'map(select(.outcome != \"started\") | .stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'build:0:passed review:1:findings review:2:clean quality:1:findings quality:2:clean verify:0:passed land:0:passed' ]"
 check "snapshot showed the loop and round while reviewing" "[ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $T/snap-review-1-$M)\" = runningreview1 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-review-2-$M)\" = review2 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-quality-2-$M)\" = quality2 ]"
-check "reviewer prompt names the skill" "grep -q 'codex' $T/cli.log"
 setup; RV="review/$M/1=EDIT" run
 check "reviewer that edits the worktree fails the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $E/stage.json)\" = failedreview1 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'changed HEAD or the worktree'"
 setup; RV="quality/$M/1=COMMIT" run

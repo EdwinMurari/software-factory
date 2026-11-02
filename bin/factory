@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# The software factory: take one ready ticket of a ticket set through build, verification and landing on local main.
+# The software factory: take the ready tickets of a ticket set through build, verification and landing on local main.
 #   factory run .scratch/<feature>      (run on Berry, in the project's main checkout)
+#   factory status .scratch/<feature>   exit 0: every ticket done; 1: a ticket failed or the set is halted; 3: work remains
 # Upstream skills own every agent instruction. This script only picks the skill, the worktree and what counts as done.
 # Roles are cli:model[:effort]. Env overrides: IMPLEMENTER, REVIEWERS (space-separated list), MERGER.
 set -euo pipefail
@@ -10,6 +11,9 @@ IMPLEMENTER="${IMPLEMENTER:-claude:claude-sonnet-5-5}"
 REVIEWERS="${REVIEWERS:-codex:gpt-6.1-sol:high}"
 MERGER="${MERGER:-claude:claude-opus-5-5}"
 HEARTBEAT_SECS="${HEARTBEAT_SECS:-10}"
+MEM_MIN_KIB="${MEM_MIN_KIB:-2097152}"      # a new ticket waits while free memory is under 2 GiB, unless nothing runs
+MEM_POLL_SECS="${MEM_POLL_SECS:-5}"
+MEMINFO="${MEMINFO:-/proc/meminfo}"
 # Non-interactive shells on Berry lack the agent CLIs and Node. Appended, so earlier entries win.
 export PATH="$PATH:/home/berry/.local/bin:/home/berry/.nvm/versions/node/v26.5.0/bin"
 # Berry has no git identity configured; agents and landings commit as the identity Berry's history already uses.
@@ -37,7 +41,9 @@ run_state() { # STATUS: whether this run is running or stopped
     '{status: $s, started: $started, pid: ($pid | tonumber), halted: ($halt == "true")}' | atomic "$EVIDENCE/run.json"
 }
 # ticket_state ID STATE STAGE ROUND REASON LOG: rewrite that ticket's entry in the stage snapshot.
-ticket_state() {
+# Tickets run in parallel, so every snapshot update takes the evidence lock.
+ticket_state() { ( flock 9 && ticket_state_locked "$@" ) 9>"$EVIDENCE/evidence.lock"; }
+ticket_state_locked() {
   local cur='{}' out; [ -f "$EVIDENCE/stage.json" ] && cur="$(cat "$EVIDENCE/stage.json")"
   # Serialise first: a failed jq must not replace the previous snapshot with an empty file.
   out="$(jq --arg id "$1" --arg state "$2" --arg stage "$3" --argjson round "${4:-0}" --arg reason "${5:-}" --arg log "${6:-}" \
@@ -46,11 +52,14 @@ ticket_state() {
   printf '%s\n' "$out" | atomic "$EVIDENCE/stage.json"
 }
 # ticket_clear ID: drop that ticket's snapshot entry. A landed ticket's done state lives only in its ticket file.
-ticket_clear() {
+ticket_clear() { ( flock 9 && ticket_clear_locked "$@" ) 9>"$EVIDENCE/evidence.lock"; }
+ticket_clear_locked() {
   local cur='{}' out; [ -f "$EVIDENCE/stage.json" ] && cur="$(cat "$EVIDENCE/stage.json")"
   out="$(jq --arg id "$1" 'del(.[$id])' <<<"$cur")" || return 1
   printf '%s\n' "$out" | atomic "$EVIDENCE/stage.json"
 }
+# snap_state ID: that ticket's state in the stage snapshot (running, failed), or nothing.
+snap_state() { [ -f "$EVIDENCE/stage.json" ] || return 0; jq -r --arg id "$1" '.[$id].state // empty' "$EVIDENCE/stage.json"; }
 timeline() { # ID STAGE ROUND OUTCOME: one appended event
   jq -nc --arg t "$(now)" --arg id "$1" --arg stage "$2" --argjson round "${3:-0}" --arg outcome "$4" \
     '{time: $t, ticket: $id, stage: $stage, round: $round, outcome: $outcome}' >>"$EVIDENCE/timeline.jsonl"
@@ -129,9 +138,9 @@ Do not deploy, release or push." || return 1
 land() {
   local id=$1 br logp="$EVIDENCE/logs/$1-land"; br="$(branch_of "$1")"
   stage_start "$id" land || return 1
-  git -C "$MAIN" merge -q --ff-only "$br" >"$logp-git.log" 2>&1 8>&- \
+  git -C "$MAIN" merge -q --ff-only "$br" >"$logp-git.log" 2>&1 8>&- 7>&- \
     || { fail "$id" land "main cannot fast-forward to $br" "$logp-git.log"; return 1; }
-  (cd "$MAIN" && "$VERIFY" check) >"$logp-check.log" 2>&1 8>&- \
+  (cd "$MAIN" && "$VERIFY" check) >"$logp-check.log" 2>&1 8>&- 7>&- \
     || { touch "$EVIDENCE/halt"; fail "$id" land "check failed on main" "$logp-check.log"; return 1; }
   [ -z "$(git -C "$MAIN" status --porcelain)" ] \
     || { touch "$EVIDENCE/halt"; fail "$id" land "the check left uncommitted or untracked files on main" "$logp-check.log"; return 1; }
@@ -139,9 +148,9 @@ land() {
   heartbeat_alive "$id" || { touch "$EVIDENCE/halt"; return 1; }
   local f; f="$(file_of "$id")"
   { sed -i -E '0,/^(\**[Ss]tatus:\**[[:space:]]*).*/s//\1done/' "$f" \
-      && git -C "$MAIN" commit -q -m "Mark ticket $id done" -- "$(rel_file "$id")"; } >"$logp-done.log" 2>&1 8>&- \
+      && git -C "$MAIN" commit -q -m "Mark ticket $id done" -- "$(rel_file "$id")"; } >"$logp-done.log" 2>&1 8>&- 7>&- \
     || { touch "$EVIDENCE/halt"; fail "$id" land "cannot commit done status" "$logp-done.log"; return 1; }
-  { git -C "$MAIN" worktree remove --force "$WORK/$id" && git -C "$MAIN" branch -q -d "$br"; } >"$logp-clean.log" 2>&1 8>&- \
+  { git -C "$MAIN" worktree remove --force "$WORK/$id" && git -C "$MAIN" branch -q -d "$br"; } >"$logp-clean.log" 2>&1 8>&- 7>&- \
     || { touch "$EVIDENCE/halt"; fail "$id" land "cannot remove worktree or branch" "$logp-clean.log"; return 1; }
   heartbeat_alive "$id" || { touch "$EVIDENCE/halt"; return 1; }
   ticket_clear "$id" || { touch "$EVIDENCE/halt"; fail "$id" land "cannot clear the stage snapshot" ""; return 1; }
@@ -155,7 +164,9 @@ heartbeat_alive() {
 }
 ticket_job() {
   local id=$1
-  build "$id" && verify "$id" && heartbeat_alive "$id" && land "$id"
+  build "$id" && verify "$id" && heartbeat_alive "$id" && {
+    ( flock 7 && { [ ! -f "$EVIDENCE/halt" ] || { fail "$id" land "ticket set halted"; exit 1; }; } && land "$id" ) 7>"$EVIDENCE/land.lock"
+  }
 }
 
 # ---- preflight ----
@@ -196,37 +207,147 @@ preflight() {
   [ ! -f "$EVIDENCE/halt" ] || die "$FEATURE is halted after a landing failed"
 }
 
-cmd_run() {
-  [ "$#" -eq 1 ] || die "usage: factory run <ticket-set>"
+load_set() {
   SETDIR="$(cd "$1" 2>/dev/null && pwd -P)" || die "no ticket set folder $1"
   MAIN="$(git -C "$SETDIR" rev-parse --show-toplevel 2>/dev/null)" || die "$SETDIR is not in a Git repository"
   SET="${SETDIR#"$MAIN"/}"; FEATURE="${SET##*/}"; ISSUES="$SETDIR/issues"; SPEC="$SETDIR/spec.md"
   EVIDENCE="$SETDIR/factory"; WORK="$WORK_ROOT/${MAIN##*/}/$FEATURE"
+}
+
+# ---- scheduling ----
+free_kib() { awk '/^MemAvailable:/ { print $2 }' "$MEMINFO" 2>/dev/null; }
+mem_ok() { local f; f="$(free_kib)"; [ -n "$f" ] && [ "$f" -ge "$MEM_MIN_KIB" ]; }
+# next_ready: the first ticket that is ready, never started, and not running now. A failed ticket keeps its snapshot entry, so it never restarts.
+next_ready() {
+  local c state
+  for c in $(ids); do
+    case " ${JOBS[*]:-} " in *" $c "*) continue ;; esac
+    state="$(snap_state "$c")" || die "cannot read $EVIDENCE/stage.json"
+    [ -z "$state" ] || continue
+    if is_ready "$c"; then echo "$c"; return; fi
+  done
+}
+start_job() {
+  ticket_state "$1" running build 0 || return 1
+  ( ticket_job "$1" ) &
+  JOBS[$!]=$1
+  log "start: $1; implementer $IMPLEMENTER"
+}
+# finish_job PID RC: a job that ended without recording its outcome fails its ticket.
+finish_job() {
+  local id=${JOBS[$1]}; unset "JOBS[$1]"
+  [ "$2" -eq 0 ] || FAILED=1
+  case "$(snap_state "$id" 2>/dev/null)" in
+    running|"") if [ "$2" -ne 0 ]; then fail "$id" unknown "unexpected exit $2"; fi ;;
+  esac
+  if [ "$2" -eq 0 ] && ! is_done "$id"; then FAILED=1; fail "$id" unknown "the job ended without recording its outcome"; fi
+}
+cleanup() {
+  local pid
+  for pid in "${!JOBS[@]}"; do
+    pkill -TERM -P "$pid" 2>/dev/null || true; kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+    is_done "${JOBS[$pid]}" || [ "$(snap_state "${JOBS[$pid]}" 2>/dev/null)" = failed ] || fail "${JOBS[$pid]}" unknown "the factory stopped while the ticket ran"
+  done
+  for pid in "$HEARTBEAT_PID" "$TICK"; do
+    [ -z "$pid" ] || { kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; }
+  done
+  run_state stopped
+}
+
+cmd_run() {
+  [ "$#" -eq 1 ] || die "usage: factory run <ticket-set>"
+  load_set "$1"
   preflight
   mkdir -p "$EVIDENCE/logs" "$WORK"
   printf '*\n' >"$EVIDENCE/.gitignore"   # evidence is never committed
   exec 8>"$EVIDENCE/run.lock"
   flock -n 8 || die "$FEATURE already has a run in progress"
 
-  local id=""
-  local c; for c in $(ids); do if is_ready "$c"; then id=$c; break; fi; done
+  # A ticket still marked running belongs to a run that ended without recording its outcome: it failed.
+  local c state
+  for c in $(ids); do
+    state="$(snap_state "$c")" || die "cannot read $EVIDENCE/stage.json"
+    [ "$state" != running ] || is_done "$c" || fail "$c" unknown "an earlier run ended without recording the outcome"
+  done
   STARTED="$(now)"
-  HEARTBEAT_PID=""
-  trap '[ -z "$HEARTBEAT_PID" ] || { kill "$HEARTBEAT_PID" 2>/dev/null || true; wait "$HEARTBEAT_PID" 2>/dev/null || true; }; run_state stopped' EXIT
+  HEARTBEAT_PID=""; TICK=""; FAILED=0
+  declare -gA JOBS=()
+  trap cleanup EXIT
+  trap 'exit 143' TERM INT HUP
   run_state running
   now | atomic "$EVIDENCE/heartbeat" || die "cannot write the heartbeat"
-  # The writer exits on its first failed write; heartbeat_alive then fails the run before landing.
+  # The writer exits on its first failed write; heartbeat_alive then fails the ticket before landing.
   ( exec 8>&-; while :; do now | atomic "$EVIDENCE/heartbeat" || exit 1; sleep "$HEARTBEAT_SECS"; done ) &
   HEARTBEAT_PID=$!
-  [ -n "$id" ] || { log "no ready ticket"; return 0; }
-  log "start: $id; implementer $IMPLEMENTER"
-  # Any exit that did not record a failure still fails the ticket.
-  local rc=0; ticket_job "$id" || rc=$?
-  [ "$rc" -eq 0 ] || { [ "$(jq -r --arg id "$id" '.[$id].state' "$EVIDENCE/stage.json" 2>/dev/null)" = failed ] \
-    || fail "$id" unknown "unexpected exit $rc"; return 1; }
+
+  local id pid rc waiting started=0
+  while :; do
+    waiting=0
+    if [ ! -f "$EVIDENCE/halt" ]; then
+      while [ "${#JOBS[@]}" -lt 2 ]; do
+        id="$(next_ready)" || exit 1
+        [ -n "$id" ] || break
+        if [ "${#JOBS[@]}" -gt 0 ] && ! mem_ok; then waiting=1; break; fi
+        start_job "$id"; started=1
+      done
+    fi
+    [ "${#JOBS[@]}" -gt 0 ] || break
+    if [ "$waiting" -eq 1 ] && [ -z "$TICK" ]; then sleep "$MEM_POLL_SECS" & TICK=$!; fi
+    rc=0; wait -n -p pid || rc=$?
+    if [ "$pid" = "$TICK" ]; then TICK=""
+    elif [ -n "${JOBS[$pid]:-}" ]; then finish_job "$pid" "$rc"
+    fi
+  done
+  [ "$started" -eq 1 ] || log "no ready ticket"
+  if [ "$FAILED" -ne 0 ] || [ -f "$EVIDENCE/halt" ]; then return 1; fi
+}
+
+# ---- status ----
+title_of() { grep -m1 -E '^# ' "$(file_of "$1")" | sed 's/^#[[:space:]]*//' || true; }
+cmd_status() {
+  [ "$#" -eq 1 ] || die "usage: factory status <ticket-set>"
+  load_set "$1"
+  compgen -G "$ISSUES/*.md" >/dev/null || die "$SET has no issues/*.md"
+  local snap='{}' runstate="not started" alive=0 halted="" c d st line blockers failed=0 open=0 total=0
+  [ ! -f "$EVIDENCE/stage.json" ] || snap="$(cat "$EVIDENCE/stage.json")"
+  jq -e type <<<"$snap" >/dev/null 2>&1 || die "cannot read $EVIDENCE/stage.json"
+  if [ -f "$EVIDENCE/run.lock" ]; then
+    if ( flock -n 8 ) 8<"$EVIDENCE/run.lock" 2>/dev/null; then runstate=stopped; else runstate=running; alive=1; fi
+  fi
+  if [ -f "$EVIDENCE/halt" ]; then halted=", halted after a landing failed"; failed=1; fi
+  echo "ticket set $FEATURE: run $runstate$halted"
+  for c in $(ids); do
+    total=$((total + 1))
+    is_done "$c" && continue
+    open=$((open + 1))
+    st="$(jq -r --arg id "$c" '.[$id].state // empty' <<<"$snap")"
+    if [ "$(status_of "$c")" != ready-for-agent ]; then
+      line="not for agent (status: $(status_of "$c"))"
+    elif [ "$st" = running ] && [ "$alive" -eq 0 ]; then
+      line="failed at $(jq -r --arg id "$c" '.[$id].stage' <<<"$snap"): the run stopped without recording the exit"; failed=1
+    elif [ "$st" = running ]; then
+      line="running: $(jq -r --arg id "$c" '.[$id] | .stage + (if .round > 0 then ", round \(.round)" else "" end)' <<<"$snap")"
+    elif [ "$st" = failed ]; then
+      line="failed at $(jq -r --arg id "$c" '.[$id] | "\(.stage): \(.reason // "no reason recorded")" + (if .log then " (log: \(.log))" else "" end)' <<<"$snap")"; failed=1
+    else
+      blockers=""
+      for d in $(deps_of "$c"); do
+        is_done "$d" && continue
+        [ "$(jq -r --arg id "$d" '.[$id].state // empty' <<<"$snap")" = failed ] && d="$d (failed)"
+        blockers="${blockers:+$blockers, }$d"
+      done
+      if [ -n "$blockers" ]; then line="blocked by $blockers"; else line="ready"; fi
+    fi
+    echo "$c $(title_of "$c"): $line"
+  done
+  echo "$((total - open)) of $total done"
+  if [ "$failed" -eq 1 ]; then return 1; fi
+  if [ "$open" -gt 0 ]; then return 3; fi
+  return 0
 }
 
 case "${1:-}" in
   run) shift; cmd_run "$@" ;;
-  *) echo "usage: factory run <ticket-set>" >&2; exit 2 ;;
+  status) shift; cmd_status "$@" ;;
+  *) echo "usage: factory run|status <ticket-set>" >&2; exit 2 ;;
 esac

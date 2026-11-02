@@ -8,10 +8,14 @@ mkdir -p "$T/bin" "$T/projects"
 cat >"$T/bin/claude" <<'X'
 #!/usr/bin/env bash
 p="$(cat)"; echo "claude $*" >>"$FAKE_STATE/cli.log"
+if [ -n "${BARRIER:-}" ] && [[ "$p" = *"Implement the ticket"* ]]; then
+  touch "$FAKE_STATE/started-$(basename "$PWD")"
+  for _ in $(seq 300); do [ -e "$FAKE_STATE/release" ] && break; sleep 0.1; done
+fi
 [ -z "${SLOW:-}" ] || for _ in $(seq 300); do [ -e "$FAKE_STATE/hbfailed" ] && break; sleep 0.1; done
 case "${FAKE:-}" in nocommit) echo noop; exit 0 ;; dirty) echo x >stray; exit 0 ;; crash) exit 3 ;; esac
 case "$p" in
-  *"Implement the ticket"*) echo built >built.txt; [ "${FAKE:-}" = badcheck ] && touch bad; [ "${FAKE:-}" = breakverify ] && printf '#!/usr/bin/env bash\\nexit 1\\n' >"${BREAKPATH:-verify.sh}"; git add -A; git commit -qm Build ;;
+  *"Implement the ticket"*) echo built >"built-$(basename "$PWD").txt"; [ "${FAKE:-}" = badcheck ] && touch bad; [ "${FAKE:-}" = breakverify ] && printf '#!/usr/bin/env bash\\nexit 1\\n' >"${BREAKPATH:-verify.sh}"; git add -A; git commit -qm Build ;;
   *"Prove the ticket"*) ;;
   *) echo "unexpected prompt" >&2; exit 1 ;;
 esac
@@ -22,7 +26,7 @@ cat >"$T/bin/codex" <<'X'
 echo "codex $*" >>"$FAKE_STATE/cli.log"
 while [ $# -gt 0 ]; do case "$1" in -C) dir=$2; shift ;; -o) out=$2; shift ;; esac; shift; done
 p="$(cat)"
-case "$p" in *"Implement the ticket"*) cd "$dir" && echo built >built.txt && git add -A && git commit -qm Build ;; esac
+case "$p" in *"Implement the ticket"*) cd "$dir" && echo built >"built-$(basename "$PWD").txt" && git add -A && git commit -qm Build ;; esac
 echo ok >"$out"
 X
 # mv shim: HBFAIL=always fails every heartbeat write; trip fails after hbtrip exists and touches hbfailed; HBFAIL=later fails every one after the first.
@@ -67,9 +71,9 @@ echo "== happy path"
 unset FAKE; setup; run
 check "exit 0" "[ $rc -eq 0 ]"
 check "01 done" "[ \"\$(st 01)\" = done ]"
-check "02 left (one ticket per run)" "[ \"\$(st 02)\" = ready-for-agent ]"
+check "02 runs after its blocker" "[ \"\$(st 02)\" = done ]"
 check "03 untouched" "[ \"\$(st 03)\" = needs-triage ]"
-check "main has the build commit, then a commit that only changes the ticket status" "[ \$(git -C $T/proj rev-list --count main) -ge 3 ] && [ \"\$(git -C $T/proj show -1 --name-only --format=)\" = \"$S/issues/\$(basename \$(ls $T/proj/$S/issues/01-*.md))\" ]"
+check "main has both builds and a status-only commit" "[ \$(git -C $T/proj rev-list --count main) -ge 5 ] && [ \"\$(git -C $T/proj show -1 --name-only --format=)\" = \"$S/issues/\$(basename \$(ls $T/proj/$S/issues/02-*.md))\" ]"
 check "main clean" "[ -z \"\$(git -C $T/proj status --porcelain)\" ]"
 check "worktree and branch removed" "[ -z \"\$(git -C $T/proj branch --list 'ticket/*')\" ] && [ \$(git -C $T/proj worktree list | wc -l) = 1 ] && [ ! -d $T/work/proj/feat/01 ]"
 check "evidence ignored by git" "[ -d $E ] && git -C $T/proj check-ignore -q $S/factory/run.json"
@@ -79,6 +83,38 @@ check "snapshot holds no done entry" "[ \"\$(jq -r '.\"01\" // \"none\"' $E/stag
 check "claude log has full output, md the final message" "grep -q '\"type\":\"result\"' $E/logs/01-build.log && [ \"\$(cat $E/logs/01-build.md)\" = ok ]"
 check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"verify\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
 check "default role is claude sonnet" "grep -q 'claude.*claude-sonnet-5-5' $T/cli.log"
+
+echo "== scheduling and status"
+setup; sed -i 's/Blocked by:\*\* 01/Blocked by:** None/' .scratch/feat/issues/02-u.md
+printf '# 04: fourth\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/04-x.md
+git add -A; git commit -qm parallel
+rm -f "$T"/started-* "$T/release"
+(cd "$T/proj" && BARRIER=1 "${F[@]}" run "$S") >"$T/parallel.log" 2>&1 & runner=$!
+for _ in $(seq 100); do [ -e "$T/started-01" ] && [ -e "$T/started-02" ] && break; sleep 0.1; done
+(cd "$T/proj" && "${F[@]}" status "$S") >"$T/status.log" 2>&1; status_rc=$?
+check "two tickets run and a third waits" "[ -e $T/started-01 ] && [ -e $T/started-02 ] && [ ! -e $T/started-04 ]"
+check "status shows running, ready and not for agent" "[ $status_rc -eq 3 ] && grep -q '01 .*running:' $T/status.log && grep -q '04 .*ready' $T/status.log && grep -q '03 .*not for agent' $T/status.log"
+touch "$T/release"; wait "$runner" || true
+
+setup; rm -f "$T"/started-* "$T/release"; printf 'MemAvailable: 0 kB\n' >"$T/meminfo"
+sed -i 's/Blocked by:\*\* 01/Blocked by:** None/' .scratch/feat/issues/02-u.md
+git add -A; git commit -qm memory
+(cd "$T/proj" && BARRIER=1 MEMINFO="$T/meminfo" MEM_POLL_SECS=1 "${F[@]}" run "$S") >"$T/memory.log" 2>&1 & runner=$!
+for _ in $(seq 100); do [ -e "$T/started-01" ] && break; sleep 0.1; done
+sleep 2
+check "low memory permits one ticket and delays the next" "[ -e $T/started-01 ] && [ ! -e $T/started-02 ]"
+touch "$T/release"; wait "$runner" || true
+check "delayed ticket starts once no ticket runs" "[ -e $T/started-02 ]"
+
+setup; FAKE=crash run; unset FAKE
+(cd "$T/proj" && "${F[@]}" status "$S") >"$T/status.log" 2>&1; status_rc=$?
+check "failed ticket blocks its dependent in status" "[ $status_rc -eq 1 ] && grep -q '01 .*failed' $T/status.log && grep -q '02 .*blocked by 01' $T/status.log"
+run
+check "failed ticket does not restart on a later run" "[ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(st 02)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
+
+setup; mkdir -p "$E"; echo '*' >"$E/.gitignore"; printf '{"01":{"state":"running","stage":"build","round":0}}\n' >"$E/stage.json"
+run
+check "an unrecorded earlier exit fails without restarting" "[ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ] && [ \"\$(st 02)\" = ready-for-agent ]"
 
 echo "== heartbeat failures"
 unset FAKE

@@ -11,8 +11,18 @@ p="$(cat)"; echo "claude $*" >>"$FAKE_STATE/cli.log"
 [ -z "${SLOW:-}" ] || for _ in $(seq 300); do [ -e "$FAKE_STATE/hbfailed" ] && break; sleep 0.1; done
 case "${FAKE:-}" in nocommit) echo noop; exit 0 ;; dirty) echo x >stray; exit 0 ;; crash) exit 3 ;; esac
 case "$p" in
-  *"Implement the ticket"*) echo built >built.txt; [ "${FAKE:-}" = badcheck ] && touch bad; [ "${FAKE:-}" = breakverify ] && printf '#!/usr/bin/env bash\\nexit 1\\n' >"${BREAKPATH:-verify.sh}"; git add -A; git commit -qm Build ;;
-  *"Prove the ticket"*) ;;
+  *"Implement the ticket"*)
+    if [ "${FAKE:-}" = conflict ]; then echo branch >shared.txt; git add shared.txt; git commit -qm Branch; fi
+    if [ "${FAKE:-}" = conflict ] || [ "${FAKE:-}" = advance ]; then
+      (cd "$FAKE_MAIN" && echo main >main-change && if [ "$FAKE" = conflict ]; then echo main >shared.txt; fi && git add -A && git commit -qm Main)
+    fi
+    echo built >built.txt; [ "${FAKE:-}" = badcheck ] && touch bad; [ "${FAKE:-}" = breakverify ] && printf '#!/usr/bin/env bash\\nexit 1\\n' >"${BREAKPATH:-verify.sh}"; git add -A; git commit -qm Build ;;
+  *"Prove the ticket"*)
+    [ "${FAKE:-}" != verifyfail ] || exit 1
+    if [ "${FAKE:-}" = race ]; then (cd "$FAKE_MAIN" && echo race >race.txt && git add race.txt && git commit -qm Race); fi
+    [ "${REQUIRE_MAIN:-}" != 1 ] || [ -f main-change ] || exit 1 ;;
+  *"Resolve the merge conflicts"*)
+    git checkout --theirs shared.txt && git add shared.txt && git commit -qm Merge ;;
   *) echo "unexpected prompt" >&2; exit 1 ;;
 esac
 echo '{"type":"result","result":"ok"}'
@@ -57,7 +67,7 @@ setup() {
   git add -A; git commit -qm init
 }
 st() { grep -m1 Status "$T/proj/.scratch/feat/issues/$1-"*.md | sed 's/.*:\** *//'; }
-export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T/projects" FAKE_STATE="$T" HEARTBEAT_SECS=1
+export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T/projects" FAKE_STATE="$T" FAKE_MAIN="$T/proj" HEARTBEAT_SECS=1
 unset IMPLEMENTER REVIEWERS MERGER
 F=(bash "$SRC"); S=.scratch/feat; E="$T/proj/.scratch/feat/factory"
 ok=1; check() { if eval "$2"; then echo "  ok: $1"; else echo "  FAIL: $1"; ok=0; fi; }
@@ -136,6 +146,27 @@ check "another set's ticket 01 does not collide" "[ $rc -eq 0 ] && grep -q 'Stat
 echo "== no commits message"; export FAKE=nocommit; setup; run; unset FAKE
 check "reason names the missing commits" "jq -r '.\"01\".reason' $E/stage.json | grep -q 'no commits'"
 unset FAKE
+
+echo "== safe landing"
+setup; FAKE=advance REQUIRE_MAIN=1 run
+check "main is merged before verification" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ -f $T/proj/main-change ]"
+setup; echo base >shared.txt; git add shared.txt; git commit -qm base; FAKE=conflict REQUIRE_MAIN=1 run
+check "merger resolves and commits a conflict before verification" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/proj/shared.txt)\" = main ] && [ \"\$(git -C $T/proj rev-list --merges --count main)\" = 1 ] && grep -q 'claude.*claude-opus-5-5' $T/cli.log"
+setup; FAKE=verifyfail run
+check "failed verification leaves main and ticket untouched" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\".stage' $E/stage.json)\" = verify ] && [ ! -f $E/halt ]"
+setup; FAKE=race run
+check "lost fast-forward race retains branch without halting set" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ -f $T/proj/race.txt ] && git -C $T/proj show-ref --verify --quiet refs/heads/ticket/feat-01 && [ ! -f $E/halt ]"
+setup; sed -i 's/\[ ! -f bad \]/[ ! -f bad ] \&\& { [ -z "${MAINFAIL:-}" ] || [ ! -d .git ]; }/' .claude/skills/v/verify.sh; git add -A; git commit -qm mainfail
+MAINFAIL=1 run
+check "failed check on main halts subsequent runs" "[ $rc -ne 0 ] && [ -f $E/halt ] && [ \"\$(st 01)\" = ready-for-agent ]"
+run
+check "halt prevents later landing" "[ $rc -ne 0 ] && grep -q halted $T/run.log && [ \"\$(st 02)\" = ready-for-agent ]"
+setup; mkdir -p .scratch/other/issues; echo spec >.scratch/other/spec.md
+printf '# 01: o\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/other/issues/01-o.md
+git add -A; git commit -qm other; mkdir -p "$E"; printf "*\n" >"$E/.gitignore"; exec 7>"$E/landing.lock"; flock -x 7
+run .scratch/other
+check "another ticket set lands while this set's landing lock is held" "[ $rc -eq 0 ] && grep -q 'Status:\*\* done' $T/proj/.scratch/other/issues/01-o.md"
+flock -u 7; exec 7>&-
 
 echo "== preflight"
 setup no-env; run; check "no .factory.env refused" "[ $rc -ne 0 ] && grep -q create-verification-skill $T/run.log"

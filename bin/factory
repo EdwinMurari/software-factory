@@ -2,6 +2,7 @@
 # The software factory: take the ready tickets of a ticket set through build, verification and landing on local main.
 #   factory run .scratch/<feature>      (run on Berry, in the project's main checkout)
 #   factory status .scratch/<feature>   exit 0: every ticket done; 1: a ticket failed or the set is halted; 3: work remains
+#   factory retry .scratch/<feature> <id>...
 # Upstream skills own every agent instruction. This script only picks the skill, the worktree and what counts as done.
 # Each ticket passes a code-review loop, then a thermo-nuclear-code-quality-review loop, before verification.
 # Roles are cli:model[:effort]. Env overrides: IMPLEMENTER, REVIEWERS (space-separated list), MERGER.
@@ -23,6 +24,7 @@ export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-berry}" GIT_AUTHOR_EMAIL="${GIT_AUTHO
 export GIT_COMMITTER_NAME="${GIT_COMMITTER_NAME:-$GIT_AUTHOR_NAME}" GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-$GIT_AUTHOR_EMAIL}"
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+process_start() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '$1 != "Z" {print $20}'; }
 log() { echo "$(TZ=Australia/Brisbane date '+%H:%M AEST') [$FEATURE] $*"; }
 die() { echo "factory: $*" >&2; exit 1; }
 
@@ -78,6 +80,19 @@ fail() { # ID STAGE REASON LOG [ROUND]
   return 0
 }
 
+# Stage markers bind completed work to a specific branch commit.
+marker_passed() {
+  local marker="$EVIDENCE/markers/$1-$2" head
+  [ -f "$marker" ] || return 1
+  head="$(git -C "$WORK/$1" rev-parse HEAD)" || return 1
+  [ "$(cat "$marker")" = "$head" ]
+}
+mark_passed() { git -C "$WORK/$1" rev-parse HEAD | atomic "$EVIDENCE/markers/$1-$2"; }
+build_completed() {
+  local marker="$EVIDENCE/markers/$1-build"
+  [ -f "$marker" ] && git -C "$WORK/$1" merge-base --is-ancestor "$(cat "$marker")" HEAD 2>/dev/null
+}
+
 # ---- agents ----
 # agent ROLE DIR LOG <<<PROMPT: one fresh agent with no sandbox or approval prompts.
 # Its final message is saved as LOG.md and its full output as LOG.log. Only this function knows CLI flags.
@@ -126,19 +141,28 @@ commits_ahead() { git -C "$MAIN" rev-list --count "main..$(branch_of "$1")"; }
 
 build() {
   local id=$1 wt="$WORK/$1" br logp="$EVIDENCE/logs/$1-worktree.log"; br="$(branch_of "$1")"
-  stage_start "$id" build || return 1
   if [ -d "$wt" ]; then
     [ "$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null)" = "$wt" ] && [ "$(git -C "$wt" symbolic-ref --short HEAD 2>/dev/null)" = "$br" ] \
       || { fail "$id" build "worktree $wt is not on $br" "$logp"; return 1; }
     settled "$id" build "$EVIDENCE/logs/$id-build" 0 || return 1
-    if [ "$(commits_ahead "$id")" -gt 0 ]; then stage_end "$id" build; return; fi
+    marker_passed "$id" build && return 0
   else
-    git -C "$MAIN" worktree add -q -b "$br" "$wt" main >"$logp" 2>&1 6>&- 7>&- 8>&- \
-      || { fail "$id" build "cannot create worktree $wt on $br" "$logp"; return 1; }
+    if git -C "$MAIN" show-ref --verify --quiet "refs/heads/$br"; then
+      git -C "$MAIN" worktree add -q "$wt" "$br" >"$logp" 2>&1 6>&- 7>&- 8>&- \
+        || { fail "$id" build "cannot reuse worktree $wt on $br" "$logp"; return 1; }
+    else
+      git -C "$MAIN" worktree add -q -b "$br" "$wt" main >"$logp" 2>&1 6>&- 7>&- 8>&- \
+        || { fail "$id" build "cannot create worktree $wt on $br" "$logp"; return 1; }
+    fi
+    settled "$id" build "$EVIDENCE/logs/$id-build" 0 || return 1
+  fi
+  stage_start "$id" build || return 1
+  if [ "$(commits_ahead "$id")" -gt 0 ] || build_completed "$id"; then
+    mark_passed "$id" build && stage_end "$id" build; return
   fi
   write_step "$id" build "Implement the ticket in full." || return 1
   [ "$(commits_ahead "$id")" -gt 0 ] || { fail "$id" build "no commits on $br" "$EVIDENCE/logs/$id-build.log"; return 1; }
-  stage_end "$id" build || return 1
+  mark_passed "$id" build && stage_end "$id" build || return 1
 }
 
 cmd_retry() {
@@ -152,7 +176,10 @@ cmd_retry() {
     [ "$(snap_state "$id")" = failed ] || die "$id is not a failed ticket"
   done
   for id in "$@"; do ticket_clear "$id" || die "cannot clear failure for $id"; done
-  rm -f "$EVIDENCE/halt"
+  rm -f "$EVIDENCE/halt" || die "cannot clear halt"
+  if [ -f "$EVIDENCE/run.json" ]; then
+    jq '.halted = false' "$EVIDENCE/run.json" | atomic "$EVIDENCE/run.json" || die "cannot update run state"
+  fi
 }
 
 # review_round ID STAGE SKILL ROUND: fresh read-only reviewers in parallel. Returns 0 clean, 2 findings, 1 failed.
@@ -197,9 +224,10 @@ PROMPT
 # review_loop ID STAGE SKILL: review rounds, each followed by a fresh fixer, until every reviewer is clean.
 review_loop() {
   local id=$1 stage=$2 skill=$3 round rc
+  marker_passed "$id" "$stage" && return 0
   for round in $(seq 1 "$MAX_ROUNDS"); do
     rc=0; review_round "$id" "$stage" "$skill" "$round" || rc=$?
-    case $rc in 0) return 0 ;; 2) ;; *) return 1 ;; esac
+    case $rc in 0) mark_passed "$id" "$stage"; return $? ;; 2) ;; *) return 1 ;; esac
     if [ "$round" -eq "$MAX_ROUNDS" ]; then
       fail "$id" "$stage" "findings remain after $MAX_ROUNDS rounds" "${REVIEWS[0]}.md" "$round"; return 1
     fi
@@ -209,17 +237,19 @@ review_loop() {
 
 verify() {
   local id=$1
+  marker_passed "$id" verify && return 0
   stage_start "$id" verify || return 1
   write_step "$id" verify "Prove the ticket on a real instance with the verify skill at $VERIFY_SKILL/SKILL.md, run from this
 worktree. If anything fails, fix it, then verify again until the ticket's behaviour is proved.
 Do not deploy, release or push." || return 1
-  stage_end "$id" verify || return 1
+  mark_passed "$id" verify && stage_end "$id" verify || return 1
 }
 
 merge_main() {
   local id=$1 wt="$WORK/$1" logp="$EVIDENCE/logs/$1-merge" base
   base="$(git -C "$MAIN" rev-parse main)" || return 1
   MERGED_MAIN="$base"
+  if marker_passed "$id" merge && git -C "$wt" merge-base --is-ancestor "$base" HEAD; then return 0; fi
   stage_start "$id" merge || return 1
   if ! git -C "$wt" merge --ff --no-edit "$base" >"$logp-git.log" 2>&1 6>&- 7>&- 8>&-; then
     if [ -z "$(git -C "$wt" diff --name-only --diff-filter=U)" ]; then
@@ -235,7 +265,7 @@ PROMPT
     && git -C "$wt" merge-base --is-ancestor "$base" HEAD \
     || { fail "$id" merge "main was not merged and committed" "$logp-git.log"; return 1; }
   settled "$id" merge "$logp" || return 1
-  stage_end "$id" merge
+  mark_passed "$id" merge && stage_end "$id" merge
 }
 
 land() {
@@ -245,8 +275,9 @@ land() {
     flock -xn 6 || { fail "$id" land "main checkout is busy"; exit 1; }
     [ "$(git -C "$MAIN" rev-parse main)" = "$MERGED_MAIN" ] \
       || { fail "$id" land "main changed after verification"; exit 1; }
+    touch "$EVIDENCE/landing-$id" || { fail "$id" land "cannot record landing"; exit 1; }
     git -C "$MAIN" merge -q --ff-only "$br" >"$logp-git.log" 2>&1 6>&- 7>&- 8>&- \
-      || { fail "$id" land "main cannot fast-forward to $br" "$logp-git.log"; exit 1; }
+      || { rm -f "$EVIDENCE/landing-$id"; fail "$id" land "main cannot fast-forward to $br" "$logp-git.log"; exit 1; }
     (cd "$MAIN" && "$VERIFY" check) >"$logp-check.log" 2>&1 6>&- 7>&- 8>&- \
       || { touch "$EVIDENCE/halt"; fail "$id" land "check failed on main" "$logp-check.log"; exit 1; }
     [ -z "$(git -C "$MAIN" status --porcelain)" ] \
@@ -263,6 +294,7 @@ land() {
   heartbeat_alive "$id" || { touch "$EVIDENCE/halt"; return 1; }
   ticket_clear "$id" || { touch "$EVIDENCE/halt"; fail "$id" land "cannot clear the stage snapshot" ""; return 1; }
   stage_end "$id" land || { touch "$EVIDENCE/halt"; return 1; }
+  rm -f "$EVIDENCE/landing-$id" || { touch "$EVIDENCE/halt"; return 1; }
   log "$id landed on main"
 }
 
@@ -359,6 +391,10 @@ stop_job_processes() {
 finish_job() {
   local id=${JOBS[$1]}
   if [ "$2" -ne 0 ] || ! is_done "$id"; then stop_job_processes "$1"; fi
+  if [ "$2" -ne 0 ] && [ -f "$EVIDENCE/landing-$id" ]; then
+    touch "$EVIDENCE/halt"
+    [ "$(snap_state "$id" 2>/dev/null)" = failed ] || fail "$id" land "the ticket stopped during landing"
+  fi
   unset "JOBS[$1]"
   [ "$2" -eq 0 ] || FAILED=1
   case "$(snap_state "$id" 2>/dev/null)" in
@@ -370,7 +406,13 @@ cleanup() {
   local pid
   for pid in "${!JOBS[@]}"; do
     stop_job_processes "$pid"
-    is_done "${JOBS[$pid]}" || [ "$(snap_state "${JOBS[$pid]}" 2>/dev/null)" = failed ] || fail "${JOBS[$pid]}" unknown "the factory stopped while the ticket ran"
+    if [ -f "$EVIDENCE/landing-${JOBS[$pid]}" ]; then
+      touch "$EVIDENCE/halt"
+      fail "${JOBS[$pid]}" land "the factory stopped during landing"
+    elif ! is_done "${JOBS[$pid]}" && [ "$(snap_state "${JOBS[$pid]}" 2>/dev/null)" != failed ]; then
+      if [ "$INTERRUPTED" -eq 1 ]; then ticket_clear "${JOBS[$pid]}" || fail "${JOBS[$pid]}" unknown "cannot record interruption"
+      else fail "${JOBS[$pid]}" unknown "the factory stopped while the ticket ran"; fi
+    fi
   done
   for pid in "$HEARTBEAT_PID" "$TICK"; do
     [ -z "$pid" ] || { kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; }
@@ -382,7 +424,7 @@ cmd_run() {
   [ "$#" -eq 1 ] || die "usage: factory run <ticket-set>"
   load_set "$1"
   preflight
-  mkdir -p "$EVIDENCE/logs" "$WORK"
+  mkdir -p "$EVIDENCE/logs" "$EVIDENCE/markers" "$WORK"
   printf '*\n' >"$EVIDENCE/.gitignore"   # evidence is never committed
   exec 8>"$EVIDENCE/run.lock"
   flock -n 8 || die "$FEATURE already has a run in progress"
@@ -391,18 +433,38 @@ cmd_run() {
   local c state
   for c in $(ids); do
     state="$(snap_state "$c")" || die "cannot read $EVIDENCE/stage.json"
-    [ "$state" != running ] || is_done "$c" || fail "$c" unknown "an earlier run ended without recording the outcome"
+    if [ "$state" = running ]; then
+      if [ -f "$EVIDENCE/landing-$c" ]; then
+        touch "$EVIDENCE/halt"
+        fail "$c" land "an earlier run ended during landing"
+        if [ -f "$EVIDENCE/run.json" ]; then jq '.status = "stopped" | .halted = true' "$EVIDENCE/run.json" | atomic "$EVIDENCE/run.json"; fi
+        die "$FEATURE is halted after an interrupted landing"
+      fi
+      is_done "$c" || fail "$c" unknown "an earlier run ended without recording the outcome"
+    fi
+    if is_done "$c" && [ -f "$EVIDENCE/landing-$c" ] && [ -z "$state" ]; then
+      if [ -d "$WORK/$c" ]; then git -C "$MAIN" worktree remove --force "$WORK/$c" || die "cannot remove completed worktree $c"; fi
+      if git -C "$MAIN" show-ref --verify --quiet "refs/heads/$(branch_of "$c")"; then
+        git -C "$MAIN" branch -q -d "$(branch_of "$c")" || die "cannot remove completed branch $c"
+      fi
+      rm -f "$EVIDENCE/landing-$c" || die "cannot clear completed landing $c"
+    fi
   done
   STARTED="$(now)"
-  HEARTBEAT_PID=""; TICK=""; FAILED=0
+  HEARTBEAT_PID=""; TICK=""; FAILED=0; INTERRUPTED=0
   declare -gA JOBS=()
   set -m
   trap cleanup EXIT
-  trap 'exit 143' TERM INT HUP
+  trap 'INTERRUPTED=1; exit 143' TERM INT HUP
   run_state running
   now | atomic "$EVIDENCE/heartbeat" || die "cannot write the heartbeat"
-  # The writer exits on its first failed write; heartbeat_alive then fails the ticket before landing.
-  ( exec 8>&-; while :; do now | atomic "$EVIDENCE/heartbeat" || exit 1; sleep "$HEARTBEAT_SECS"; done ) &
+  # The writer stops if its parent exits, including an untrappable SIGKILL.
+  local parent_start; parent_start="$(process_start "$$")"
+  [ -n "$parent_start" ] || die "cannot identify the factory process"
+  ( exec 8>&-; while [ "$(process_start "$$")" = "$parent_start" ]; do
+      now | atomic "$EVIDENCE/heartbeat" || exit 1
+      sleep "$HEARTBEAT_SECS"
+    done ) &
   HEARTBEAT_PID=$!
 
   local id pid rc waiting started=0

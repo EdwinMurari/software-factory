@@ -47,6 +47,7 @@ case "$p" in
       [ -f "$FAKE_STATE/verified-feat" ] && [ -f "$FAKE_STATE/verified-other" ] || exit 1
     fi
     [ "${FAKE:-}" != verifyfail ] || exit 1
+    if [ "${VERIFY_COMMIT:-}" = 1 ] && [ ! -f verified ]; then touch verified; git add verified; git commit -qm Verify; fi
     if [ "${FAKE:-}" = race ]; then (cd "$FAKE_MAIN" && echo race >race.txt && git add race.txt && git commit -qm Race); fi
     [ "${REQUIRE_MAIN:-}" != 1 ] || [ -f main-change ] || exit 1 ;;
   *"Resolve the merge conflicts"*)
@@ -68,6 +69,10 @@ case "$p" in
 esac
 # Review: RV is a list of KEY=ACTION, KEY = skill/model/round. Default CLEAN. Actions: CLEAN FINDINGS NOVERDICT EDIT COMMIT.
 n=$(( $(cat "$FAKE_STATE/cnt-$skill-$model" 2>/dev/null || echo 0) + 1 )); echo $n >"$FAKE_STATE/cnt-$skill-$model"
+if [ -n "${REVIEW_BARRIER:-}" ] && [ "$skill" = quality ]; then
+  touch "$FAKE_STATE/quality-started"
+  while [ ! -e "$FAKE_STATE/quality-release" ]; do sleep 0.1; done
+fi
 act=CLEAN; for r in ${RV:-}; do [ "${r%%=*}" = "$skill/$model/$n" ] && act=${r#*=}; done
 cp "$FAKE_EVID/stage.json" "$FAKE_STATE/snap-$skill-$n-$model" 2>/dev/null
 case "$act" in
@@ -142,6 +147,8 @@ check "worktree and branch removed" "[ -z \"\$(git -C $T/proj branch --list 'tic
 check "evidence ignored by git" "[ -d $E ] && git -C $T/proj check-ignore -q $S/factory/run.json"
 check "run stopped" "[ \"\$(jq -r .status $E/run.json)\" = stopped ]"
 check "heartbeat written" "[ -s $E/heartbeat ]"
+heartbeat_before="$(cat "$E/heartbeat")"; /usr/bin/sleep 2
+check "heartbeat stops changing after the run" "[ \"\$(cat $E/heartbeat)\" = '$heartbeat_before' ]"
 check "snapshot holds no done entry" "[ \"\$(jq -r '.\"01\" // \"none\"' $E/stage.json)\" = none ]"
 check "claude log has full output, md the final message" "grep -q '\"type\":\"result\"' $E/logs/01-build.log && [ \"\$(cat $E/logs/01-build.md)\" = ok ]"
 check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"verify\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
@@ -188,8 +195,59 @@ nested_pid="$(cat "$T/nested-pid" 2>/dev/null)"
 kill -TERM "$runner"; wait "$runner" || true
 nested_state="$(ps -o stat= -p "${nested_pid:-0}" 2>/dev/null || true)"
 touch "$T/nested-release"
-check "stopping the factory terminates nested implementers before recording stopped" "[ -n '$nested_pid' ] && { [ -z '$nested_state' ] || [[ '$nested_state' = Z* ]]; } && [ \"\$(jq -r .status $E/run.json)\" = stopped ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
+check "stopping the factory terminates nested implementers before recording stopped" "[ -n '$nested_pid' ] && { [ -z '$nested_state' ] || [[ '$nested_state' = Z* ]]; } && [ \"\$(jq -r .status $E/run.json)\" = stopped ] && [ \"\$(jq -r '.\"01\".state // \"none\"' $E/stage.json)\" = none ]"
 [ -z "$nested_pid" ] || kill -KILL "$nested_pid" 2>/dev/null || true
+
+echo "== resume after interruption"
+setup; rm -f "$T/quality-started" "$T/quality-release"
+(cd "$T/proj" && REVIEW_BARRIER=1 exec "${F[@]}" run "$S") >"$T/interrupted-review.log" 2>&1 & runner=$!
+for _ in $(seq 100); do [ -e "$T/quality-started" ] && break; sleep 0.1; done
+kill -TERM "$runner"; wait "$runner" || true
+run
+check "interrupted run resumes directly without rebuilding or repeating review" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/cnt-review-gpt-6.1-sol)\" = 2 ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
+
+echo "== interruption during landing"
+setup; rm -f "$T/landing-check" "$T/landing-release"
+sed -i '3i if [ -n "${LAND_BARRIER:-}" ] && [ -n "$landed" ]; then touch "$FAKE_STATE/landing-check"; while [ ! -e "$FAKE_STATE/landing-release" ]; do sleep 0.1; done; fi' .claude/skills/v/verify.sh
+git add -A; git commit -qm barrier
+(cd "$T/proj" && LAND_BARRIER=1 exec "${F[@]}" run "$S") >"$T/landing-interrupt.log" 2>&1 & runner=$!
+for _ in $(seq 100); do [ -e "$T/landing-check" ] && break; sleep 0.1; done
+kill -TERM "$runner"; wait "$runner" || true
+check "interruption during main check halts and records failure" "[ -f $E/halt ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ] && [ \"\$(jq -r .halted $E/run.json)\" = true ]"
+(cd "$T/proj" && "${F[@]}" retry "$S" 01); run
+check "retry completes an interrupted landing without rebuilding" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
+setup; rm -f "$T/landing-check" "$T/landing-release" "$T/landing-pid"
+sed -i '3i if [ -n "${LAND_BARRIER:-}" ] && [ -n "$landed" ]; then echo "$BASHPID" >"$FAKE_STATE/landing-pid"; touch "$FAKE_STATE/landing-check"; while [ ! -e "$FAKE_STATE/landing-release" ]; do sleep 0.1; done; fi' .claude/skills/v/verify.sh
+git add -A; git commit -qm barrier
+(cd "$T/proj" && LAND_BARRIER=1 exec "${F[@]}" run "$S") >"$T/landing-killed.log" 2>&1 & runner=$!
+for _ in $(seq 100); do [ -s "$T/landing-pid" ] && break; sleep 0.1; done
+landing_pid="$(cat "$T/landing-pid" 2>/dev/null)"
+landing_group="$(ps -o pgid= -p "${landing_pid:-0}" | tr -d ' ')"
+[ -z "$landing_group" ] || kill -KILL -- "-$landing_group" 2>/dev/null || true
+wait "$runner"; runner_rc=$?
+check "unexpected ticket exit during main check halts before dependent landing" "[ -n '$landing_group' ] && [ $runner_rc -ne 0 ] && [ -f $E/halt ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ] && [ \"\$(st 02)\" = ready-for-agent ] && [ \"\$(jq -r .halted $E/run.json)\" = true ]"
+setup; rm -f "$T/status-committed" "$T/status-release"
+printf '#!/usr/bin/env bash\nif [ "$(git log -1 --format=%%s)" = "Mark ticket 01 done" ]; then touch "$FAKE_STATE/status-committed"; while [ ! -e "$FAKE_STATE/status-release" ]; do sleep 0.1; done; fi\n' >.git/hooks/post-commit
+chmod +x .git/hooks/post-commit
+(cd "$T/proj" && exec "${F[@]}" run "$S") >"$T/status-interrupt.log" 2>&1 & runner=$!
+for _ in $(seq 100); do [ -e "$T/status-committed" ] && break; sleep 0.1; done
+kill -TERM "$runner"; wait "$runner" || true
+check "interruption after status commit halts with worktree retained" "[ -f $E/halt ] && [ \"\$(st 01)\" = done ] && [ -d $T/work/proj/feat/01 ]"
+(cd "$T/proj" && "${F[@]}" retry "$S" 01); run
+check "retry cleans up the completed ticket before continuing" "[ $rc -eq 0 ] && [ ! -d $T/work/proj/feat/01 ] && ! git -C $T/proj show-ref --verify --quiet refs/heads/ticket/feat-01 && [ \"\$(st 02)\" = done ]"
+
+echo "== heartbeat after a killed factory"
+setup; rm -f "$T/nested-pid" "$T/nested-release"
+(cd "$T/proj" && NESTED=1 exec "${F[@]}" run "$S") >"$T/killed-factory.log" 2>&1 & runner=$!
+for _ in $(seq 100); do [ -s "$T/nested-pid" ] && [ -s "$E/heartbeat" ] && break; sleep 0.1; done
+nested_pid="$(cat "$T/nested-pid" 2>/dev/null)"
+ticket_group="$(ps -o pgid= -p "${nested_pid:-0}" | tr -d ' ')"
+kill -KILL "$runner"; wait "$runner" 2>/dev/null || true
+/usr/bin/sleep 2
+heartbeat_after_kill="$(cat "$E/heartbeat")"
+/usr/bin/sleep 2
+check "heartbeat stops after the factory is killed" "[ -n '$nested_pid' ] && [ \"\$(cat $E/heartbeat)\" = '$heartbeat_after_kill' ]"
+[ -z "$ticket_group" ] || kill -KILL -- "-$ticket_group" 2>/dev/null || true
 
 echo "== unexpected ticket shell exit"
 setup; rm -f "$T/nested-pid" "$T/nested-release" "$T/nested-escaped"
@@ -278,7 +336,7 @@ echo "== landing failure is reported"; setup
 printf '#!/bin/sh\ngit diff --cached --name-only | grep -q "^.scratch/feat/issues/01-" && exit 1\nexit 0\n' >.git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; run
 check "rejected status commit fails the run and halts" "[ $rc -ne 0 ] && [ -f $E/halt ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
 
-echo "== worktree creation fails"; setup; git branch ticket/feat-01; run
+echo "== worktree creation fails"; setup; git worktree add -q -b ticket/feat-01 "$T/occupied"; run; git worktree remove --force "$T/occupied"
 check "failure keeps git's output in a log named by the snapshot" "[ $rc -ne 0 ] && [ -s \"\$(jq -r '.\"01\".log' $E/stage.json)\" ]"
 
 echo "== two ticket sets at once"; setup
@@ -307,8 +365,33 @@ check "retry reuses the ticket branch and lands after the race" "[ $retry_rc -eq
 setup; sed -i 's/\[ ! -f bad \]/[ ! -f bad ] \&\& { [ -z "${MAINFAIL:-}" ] || [ -z "$landed" ]; }/' .claude/skills/v/verify.sh; git add -A; git commit -qm mainfail
 MAINFAIL=1 run
 check "failed check on main halts subsequent runs" "[ $rc -ne 0 ] && [ -f $E/halt ] && [ \"\$(st 01)\" = ready-for-agent ]"
+check "failed main check keeps its specific failure reason" "[ \"\$(jq -r '.\"01\".reason' $E/stage.json)\" = 'check failed on main' ]"
 run
 check "halt prevents later landing" "[ $rc -ne 0 ] && grep -q halted $T/run.log && [ \"\$(st 02)\" = ready-for-agent ]"
+echo "== resume and retry"
+setup; FAKE=verifyfail RV="quality/$M/1=FINDINGS" run
+(cd "$T/proj" && "${F[@]}" retry "$S" 01); run
+check "a quality fix invalidates the earlier review on retry" "[ $rc -eq 0 ] && [ \"\$(cat $T/cnt-review-$M)\" = 3 ] && [ \"\$(cat $T/cnt-quality-$M)\" = 3 ]"
+setup; FAKE=verifyfail run
+first_review="$(cat "$T/cnt-review-$M")"; first_quality="$(cat "$T/cnt-quality-$M")"
+(cd "$T/proj" && "${F[@]}" retry "$S" 01); retry_rc=$?
+run
+check "retry skips the passed build" "[ \$(jq -s '[.[] | select(.ticket == \"01\" and .stage == \"build\" and .outcome == \"passed\")] | length' $E/timeline.jsonl) = 1 ]"
+check "retry skips the passed merge" "[ \$(jq -s '[.[] | select(.ticket == \"01\" and .stage == \"merge\" and .outcome == \"passed\")] | length' $E/timeline.jsonl) = 1 ]"
+check "retry resumes without rebuilding or repeating passed reviews" "[ $retry_rc -eq 0 ] && [ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/cnt-review-$M)\" = $((first_review + 1)) ] && [ \"\$(cat $T/cnt-quality-$M)\" = $((first_quality + 1)) ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
+setup; FAKE=verifyfail run
+(cd "$T/work/proj/feat/01" && echo extra >extra && git add extra && git commit -qm Extra)
+(cd "$T/proj" && "${F[@]}" retry "$S" 01); run
+check "a new branch commit reruns both passed reviews" "[ $rc -eq 0 ] && [ \"\$(cat $T/cnt-review-$M)\" = 3 ] && [ \"\$(cat $T/cnt-quality-$M)\" = 3 ]"
+setup; FAKE=race VERIFY_COMMIT=1 run
+(cd "$T/proj" && "${F[@]}" retry "$S" 01); run
+check "a verification commit invalidates earlier reviews on retry" "[ $rc -eq 0 ] && [ \"\$(cat $T/cnt-review-$M)\" = 3 ] && [ \"\$(cat $T/cnt-quality-$M)\" = 3 ]"
+setup; sed -i 's/\[ ! -f bad \]/[ ! -f bad ] \&\& { [ -z "${MAINFAIL:-}" ] || [ -z "$landed" ]; }/' .claude/skills/v/verify.sh; git add -A; git commit -qm mainfail
+MAINFAIL=1 run
+(cd "$T/proj" && "${F[@]}" retry "$S" 01); retry_rc=$?
+check "retry clears the halt and updates the stopped run state" "[ $retry_rc -eq 0 ] && [ ! -f $E/halt ] && [ \"\$(jq -r .halted $E/run.json)\" = false ]"
+run
+check "retry after fast-forward does not rebuild" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
 setup; mkdir -p .scratch/other/issues; echo spec >.scratch/other/spec.md
 printf '# 01: o\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/other/issues/01-o.md
 git add -A; git commit -qm other; mkdir -p "$E"; printf "*\n" >"$E/.gitignore"; exec 7>"$E/landing.lock"; flock -x 7

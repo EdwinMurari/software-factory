@@ -2,7 +2,21 @@
 # Tests for bin/factory with fake claude and codex on PATH. Usage: factory.test.sh [FACTORY_SCRIPT]
 set -uo pipefail
 SRC="$(readlink -f "${1:-$(dirname "$0")/../bin/factory}")"
-T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+T="$(mktemp -d)"
+p1= p2=
+cleanup_children() {
+  local pid
+  for pid in "$p1" "$p2"; do
+    [ -z "$pid" ] || kill -TERM -- "-$pid" 2>/dev/null || :
+  done
+  for pid in "$p1" "$p2"; do
+    [ -z "$pid" ] || kill -KILL -- "-$pid" 2>/dev/null || :
+    [ -z "$pid" ] || wait "$pid" 2>/dev/null || :
+  done
+  p1= p2=
+}
+trap 'cleanup_children; rm -rf "$T"' EXIT
+trap 'exit 1' INT TERM
 mkdir -p "$T/bin" "$T/projects"
 # Fakes act from the prompt on stdin and from the FAKE switch. Both log which CLI ran.
 cat >"$T/bin/claude" <<'X'
@@ -154,8 +168,8 @@ check "reason names the missing commits" "jq -r '.\"01\".reason' $E/stage.json |
 unset FAKE
 
 echo "== safe landing"
-setup; FAKE=advance REQUIRE_MAIN=1 run
-check "main is merged before verification" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ -f $T/proj/main-change ]"
+setup; git config merge.ff only; FAKE=advance REQUIRE_MAIN=1 run
+check "main is merged before verification with merge.ff=only" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ -f $T/proj/main-change ]"
 setup; echo base >shared.txt; git add shared.txt; git commit -qm base; FAKE=conflict REQUIRE_MAIN=1 run
 check "merger resolves and commits a conflict before verification" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/proj/shared.txt)\" = main ] && [ \"\$(git -C $T/proj rev-list --merges --count main)\" = 1 ] && grep -q 'claude.*claude-opus-5-5' $T/cli.log"
 setup; FAKE=verifyfail run
@@ -180,8 +194,8 @@ mkdir -p .scratch/other/issues; echo spec >.scratch/other/spec.md
 printf '# 01: o\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/other/issues/01-o.md
 sed -i '3i if [ -n "${TWOSETS:-}" ] && [ -n "$landed" ]; then touch "$FAKE_STATE/main-check"; while [ ! -e "$FAKE_STATE/release-main" ]; do sleep 0.05; done; fi' .claude/skills/v/verify.sh
 git add -A; git commit -qm other
-(SET_NAME=feat FAKE=twosets TWOSETS=1 "${F[@]}" run .scratch/feat >"$T/feat.log" 2>&1; echo $? >"$T/feat.rc") & p1=$!
-(SET_NAME=other FAKE=twosets TWOSETS=1 "${F[@]}" run .scratch/other >"$T/other.log" 2>&1; echo $? >"$T/other.rc") & p2=$!
+SET_NAME=feat FAKE=twosets TWOSETS=1 setsid timeout -k 2s 45s bash -c 'bash "$1" run .scratch/feat >"$2/feat.log" 2>&1; echo $? >"$2/feat.rc"' _ "$SRC" "$T" & p1=$!
+SET_NAME=other FAKE=twosets TWOSETS=1 setsid timeout -k 2s 45s bash -c 'bash "$1" run .scratch/other >"$2/other.log" 2>&1; echo $? >"$2/other.rc"' _ "$SRC" "$T" & p2=$!
 for _ in $(seq 400); do [ -e "$T/main-check" ] && break; sleep 0.05; done
 checked_head="$(git -C "$T/proj" rev-parse main)"
 for _ in $(seq 400); do
@@ -190,7 +204,14 @@ for _ in $(seq 400); do
   sleep 0.05
 done
 check "both verified sets reach landing while the main check holds the checkout" "[ -e $T/main-check ] && [ -e $T/verified-feat ] && [ -e $T/verified-other ] && [ \"\$(jq -r '.\"01\".stage' $E/stage.json)\" = land ] && [ \"\$(jq -r '.\"01\".stage' $T/proj/.scratch/other/factory/stage.json)\" = land ] && [ ! -e $T/feat.rc ] && [ ! -e $T/other.rc ] && [ \"\$(git -C $T/proj rev-parse main)\" = $checked_head ]"
-touch "$T/release-main"; wait "$p1"; wait "$p2"
+touch "$T/release-main"
+concurrent_rc=0
+wait "$p1" || concurrent_rc=1
+wait "$p2" || concurrent_rc=1
+cleanup_children
+check "concurrent runs finish before their deadline" "[ $concurrent_rc = 0 ]"
+[ -e "$T/feat.rc" ] || echo timeout >"$T/feat.rc"
+[ -e "$T/other.rc" ] || echo timeout >"$T/other.rc"
 check "one set lands and the other fails safely" "{ [ \"\$(cat $T/feat.rc)\" = 0 ] && [ \"\$(cat $T/other.rc)\" != 0 ]; } || { [ \"\$(cat $T/other.rc)\" = 0 ] && [ \"\$(cat $T/feat.rc)\" != 0 ]; }"
 check "winner is done and loser keeps its branch" "{ [ \"\$(cat $T/feat.rc)\" = 0 ] && [ \"\$(st 01)\" = done ] && grep -q 'Status:\*\* ready-for-agent' $T/proj/.scratch/other/issues/01-o.md && git -C $T/proj show-ref --verify --quiet refs/heads/ticket/other-01; } || { [ \"\$(cat $T/other.rc)\" = 0 ] && grep -q 'Status:\*\* done' $T/proj/.scratch/other/issues/01-o.md && [ \"\$(st 01)\" = ready-for-agent ] && git -C $T/proj show-ref --verify --quiet refs/heads/ticket/feat-01; }"
 check "loser reports the changed main race" "{ [ \"\$(cat $T/feat.rc)\" != 0 ] && [ \"\$(jq -r '.\"01\".reason' $E/stage.json)\" = 'main changed after verification' ]; } || { [ \"\$(cat $T/other.rc)\" != 0 ] && [ \"\$(jq -r '.\"01\".reason' $T/proj/.scratch/other/factory/stage.json)\" = 'main changed after verification' ]; }"

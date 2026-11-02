@@ -131,7 +131,7 @@ merge_main() {
   base="$(git -C "$MAIN" rev-parse main)" || return 1
   MERGED_MAIN="$base"
   stage_start "$id" merge || return 1
-  if ! git -C "$wt" merge --no-edit "$base" >"$logp-git.log" 2>&1 8>&- 9>&-; then
+  if ! git -C "$wt" merge --ff --no-edit "$base" >"$logp-git.log" 2>&1 8>&- 9>&-; then
     if [ -z "$(git -C "$wt" diff --name-only --diff-filter=U)" ]; then
       fail "$id" merge "cannot merge main" "$logp-git.log"; return 1
     fi

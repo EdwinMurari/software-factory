@@ -128,10 +128,11 @@ build() {
 # review_round ID STAGE SKILL ROUND: fresh read-only reviewers in parallel. Returns 0 clean, 2 findings, 1 failed.
 # REVIEWS holds the log paths (without extension) of this round's reviewers.
 review_round() {
-  local id=$1 stage=$2 skill=$3 round=$4 wt="$WORK/$1" head n=0 role logp p rc=0 findings=0 pids=() v
+  local id=$1 stage=$2 skill=$3 round=$4 wt="$WORK/$1" head ref n=0 role logp i failed_log='' findings=0 pids=() v
   REVIEWS=()
   stage_start "$id" "$stage" "$round" || return 1
   head="$(git -C "$wt" rev-parse HEAD)"
+  ref="$(git -C "$wt" symbolic-ref -q HEAD || true)"
   for role in $REVIEWERS; do
     n=$((n + 1)); logp="$EVIDENCE/logs/$id-$stage-r$round-$n"; REVIEWS+=("$logp")
     agent "$role" "$wt" "$logp" <<PROMPT &
@@ -142,9 +143,11 @@ End your final message with exactly one line: VERDICT: CLEAN if there are no fin
 PROMPT
     pids+=($!)
   done
-  for p in "${pids[@]}"; do wait "$p" || rc=1; done
-  [ "$rc" -eq 0 ] || { fail "$id" "$stage" "a reviewer exited non-zero" "${REVIEWS[0]}.log" "$round"; return 1; }
-  if [ "$(git -C "$wt" rev-parse HEAD)" != "$head" ] || [ -n "$(git -C "$wt" status --porcelain)" ]; then
+  for i in "${!pids[@]}"; do
+    wait "${pids[$i]}" || { [ -n "$failed_log" ] || failed_log="${REVIEWS[$i]}.log"; }
+  done
+  [ -z "$failed_log" ] || { fail "$id" "$stage" "a reviewer exited non-zero" "$failed_log" "$round"; return 1; }
+  if [ "$(git -C "$wt" rev-parse HEAD)" != "$head" ] || [ "$(git -C "$wt" symbolic-ref -q HEAD || true)" != "$ref" ] || [ -n "$(git -C "$wt" status --porcelain)" ]; then
     fail "$id" "$stage" "a reviewer changed HEAD or the worktree" "${REVIEWS[0]}.log" "$round"; return 1
   fi
   for logp in "${REVIEWS[@]}"; do

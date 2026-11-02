@@ -33,7 +33,13 @@ esac
 n=$(( $(cat "$FAKE_STATE/cnt-$skill-$model" 2>/dev/null || echo 0) + 1 )); echo $n >"$FAKE_STATE/cnt-$skill-$model"
 act=CLEAN; for r in ${RV:-}; do [ "${r%%=*}" = "$skill/$model/$n" ] && act=${r#*=}; done
 cp "$FAKE_EVID/stage.json" "$FAKE_STATE/snap-$skill-$n-$model" 2>/dev/null
-case "$act" in EDIT) echo x >"$dir/stray" ;; COMMIT) (cd "$dir" && echo y >c.txt && git add -A && git commit -qm Sneaky) ;; esac
+case "$act" in
+  EDIT) echo x >"$dir/stray" ;;
+  COMMIT) (cd "$dir" && echo y >c.txt && git add -A && git commit -qm Sneaky) ;;
+  SWITCH) git -C "$dir" switch -qc alternate ;;
+  DETACH) git -C "$dir" switch -q --detach ;;
+  CRASH) echo 'reviewer diagnostic' >&2; exit 1 ;;
+esac
 case "$act" in
   NOVERDICT) echo "looks fine" >"$out" ;;
   EXTRA) printf 'VERDICT: CLEAN\nmore text\n' >"$out" ;;
@@ -129,6 +135,12 @@ setup; RV="review/$M/1=EDIT" run
 check "reviewer that edits the worktree fails the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $E/stage.json)\" = failedreview1 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'changed HEAD or the worktree'"
 setup; RV="quality/$M/1=COMMIT" run
 check "reviewer that changes HEAD fails the ticket in the quality loop" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + .stage' $E/stage.json)\" = failedquality ]"
+for action in SWITCH DETACH; do
+  setup; RV="review/$M/1=$action" run
+  check "reviewer $action at the same commit fails before landing" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'changed HEAD or the worktree'"
+done
+setup; REVIEWERS="codex:m1 codex:m2" RV="review/m2/1=CRASH" run
+check "second reviewer's crash names its diagnostic log" "[ $rc -ne 0 ] && [ \"\$(jq -r '.\"01\".log' $E/stage.json)\" = $E/logs/01-review-r1-2.log ] && grep -q 'reviewer diagnostic' \"\$(jq -r '.\"01\".log' $E/stage.json)\""
 setup; RV="review/$M/1=NOVERDICT" run
 check "missing verdict fails the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && jq -r '.\"01\".reason' $E/stage.json | grep -q VERDICT && [ -s \"\$(jq -r '.\"01\".log' $E/stage.json)\" ]"
 for action in EXTRA DUPLICATE; do

@@ -198,12 +198,8 @@ SET_NAME=feat FAKE=twosets TWOSETS=1 setsid timeout -k 2s 45s bash -c 'bash "$1"
 SET_NAME=other FAKE=twosets TWOSETS=1 setsid timeout -k 2s 45s bash -c 'bash "$1" run .scratch/other >"$2/other.log" 2>&1; echo $? >"$2/other.rc"' _ "$SRC" "$T" & p2=$!
 for _ in $(seq 400); do [ -e "$T/main-check" ] && break; sleep 0.05; done
 checked_head="$(git -C "$T/proj" rev-parse main)"
-for _ in $(seq 400); do
-  [ "$(jq -r '."01".stage // empty' "$E/stage.json" 2>/dev/null)" = land ] && \
-    [ "$(jq -r '."01".stage // empty' "$T/proj/.scratch/other/factory/stage.json" 2>/dev/null)" = land ] && break
-  sleep 0.05
-done
-check "both verified sets reach landing while the main check holds the checkout" "[ -e $T/main-check ] && [ -e $T/verified-feat ] && [ -e $T/verified-other ] && [ \"\$(jq -r '.\"01\".stage' $E/stage.json)\" = land ] && [ \"\$(jq -r '.\"01\".stage' $T/proj/.scratch/other/factory/stage.json)\" = land ] && [ ! -e $T/feat.rc ] && [ ! -e $T/other.rc ] && [ \"\$(git -C $T/proj rev-parse main)\" = $checked_head ]"
+for _ in $(seq 100); do [ -e "$T/feat.rc" ] || [ -e "$T/other.rc" ] && break; sleep 0.05; done
+check "contender fails while the other set's main check is still running" "[ -e $T/main-check ] && [ -e $T/verified-feat ] && [ -e $T/verified-other ] && { [ -e $T/feat.rc ] || [ -e $T/other.rc ]; } && [ ! -e $T/release-main ] && [ \"\$(git -C $T/proj rev-parse main)\" = $checked_head ]"
 touch "$T/release-main"
 concurrent_rc=0
 wait "$p1" || concurrent_rc=1
@@ -214,7 +210,7 @@ check "concurrent runs finish before their deadline" "[ $concurrent_rc = 0 ]"
 [ -e "$T/other.rc" ] || echo timeout >"$T/other.rc"
 check "one set lands and the other fails safely" "{ [ \"\$(cat $T/feat.rc)\" = 0 ] && [ \"\$(cat $T/other.rc)\" != 0 ]; } || { [ \"\$(cat $T/other.rc)\" = 0 ] && [ \"\$(cat $T/feat.rc)\" != 0 ]; }"
 check "winner is done and loser keeps its branch" "{ [ \"\$(cat $T/feat.rc)\" = 0 ] && [ \"\$(st 01)\" = done ] && grep -q 'Status:\*\* ready-for-agent' $T/proj/.scratch/other/issues/01-o.md && git -C $T/proj show-ref --verify --quiet refs/heads/ticket/other-01; } || { [ \"\$(cat $T/other.rc)\" = 0 ] && grep -q 'Status:\*\* done' $T/proj/.scratch/other/issues/01-o.md && [ \"\$(st 01)\" = ready-for-agent ] && git -C $T/proj show-ref --verify --quiet refs/heads/ticket/feat-01; }"
-check "loser reports the changed main race" "{ [ \"\$(cat $T/feat.rc)\" != 0 ] && [ \"\$(jq -r '.\"01\".reason' $E/stage.json)\" = 'main changed after verification' ]; } || { [ \"\$(cat $T/other.rc)\" != 0 ] && [ \"\$(jq -r '.\"01\".reason' $T/proj/.scratch/other/factory/stage.json)\" = 'main changed after verification' ]; }"
+check "loser reports the shared checkout race" "{ [ \"\$(cat $T/feat.rc)\" != 0 ] && [ \"\$(jq -r '.\"01\".reason' $E/stage.json)\" = 'main checkout is busy' ]; } || { [ \"\$(cat $T/other.rc)\" != 0 ] && [ \"\$(jq -r '.\"01\".reason' $T/proj/.scratch/other/factory/stage.json)\" = 'main checkout is busy' ]; }"
 check "main stays clean and neither set halts" "[ -z \"\$(git -C $T/proj status --porcelain)\" ] && [ ! -e $E/halt ] && [ ! -e $T/proj/.scratch/other/factory/halt ]"
 
 echo "== preflight"

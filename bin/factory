@@ -152,7 +152,7 @@ land() {
   local id=$1 br logp="$EVIDENCE/logs/$1-land"; br="$(branch_of "$1")"
   stage_start "$id" land || return 1
   (
-    flock -x 7 || exit 1
+    flock -xn 7 || { fail "$id" land "main checkout is busy"; exit 1; }
     [ "$(git -C "$MAIN" rev-parse main)" = "$MERGED_MAIN" ] \
       || { fail "$id" land "main changed after verification"; exit 1; }
     git -C "$MAIN" merge -q --ff-only "$br" >"$logp-git.log" 2>&1 7>&- 8>&- 9>&- \

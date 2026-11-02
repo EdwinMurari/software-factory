@@ -233,9 +233,18 @@ start_job() {
   JOBS[$!]=$1
   log "start: $1; implementer $IMPLEMENTER"
 }
+stop_job_processes() {
+  local pid=$1
+  kill -TERM -- "-$pid" 2>/dev/null || true
+  kill -KILL -- "-$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  while ps -eo pgid=,stat= | awk -v group="$pid" '$1 == group && $2 !~ /^Z/ { found=1 } END { exit !found }'; do sleep 0.05; done
+}
 # finish_job PID RC: a job that ended without recording its outcome fails its ticket.
 finish_job() {
-  local id=${JOBS[$1]}; unset "JOBS[$1]"
+  local id=${JOBS[$1]}
+  if [ "$2" -ne 0 ] || ! is_done "$id"; then stop_job_processes "$1"; fi
+  unset "JOBS[$1]"
   [ "$2" -eq 0 ] || FAILED=1
   case "$(snap_state "$id" 2>/dev/null)" in
     running|"") if [ "$2" -ne 0 ]; then fail "$id" unknown "unexpected exit $2"; fi ;;
@@ -245,10 +254,7 @@ finish_job() {
 cleanup() {
   local pid
   for pid in "${!JOBS[@]}"; do
-    kill -TERM -- "-$pid" 2>/dev/null || true
-    kill -KILL -- "-$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-    while ps -eo pgid=,stat= | awk -v group="$pid" '$1 == group && $2 !~ /^Z/ { found=1 } END { exit !found }'; do sleep 0.05; done
+    stop_job_processes "$pid"
     is_done "${JOBS[$pid]}" || [ "$(snap_state "${JOBS[$pid]}" 2>/dev/null)" = failed ] || fail "${JOBS[$pid]}" unknown "the factory stopped while the ticket ran"
   done
   for pid in "$HEARTBEAT_PID" "$TICK"; do

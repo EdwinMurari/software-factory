@@ -137,6 +137,18 @@ touch "$T/nested-release"
 check "stopping the factory terminates nested implementers before recording stopped" "[ -n '$nested_pid' ] && { [ -z '$nested_state' ] || [[ '$nested_state' = Z* ]]; } && [ \"\$(jq -r .status $E/run.json)\" = stopped ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
 [ -z "$nested_pid" ] || kill -KILL "$nested_pid" 2>/dev/null || true
 
+echo "== unexpected ticket shell exit"
+setup; rm -f "$T/nested-pid" "$T/nested-release" "$T/nested-escaped"
+(cd "$T/proj" && NESTED=1 exec "${F[@]}" run "$S") >"$T/unexpected.log" 2>&1 & runner=$!
+for _ in $(seq 100); do [ -s "$T/nested-pid" ] && break; sleep 0.1; done
+nested_pid="$(cat "$T/nested-pid" 2>/dev/null)"
+ticket_pid="$(ps -o pgid= -p "${nested_pid:-0}" | tr -d ' ')"
+[ -z "$ticket_pid" ] || kill -KILL "$ticket_pid" 2>/dev/null || true
+wait "$runner"; runner_rc=$?
+nested_state="$(ps -o stat= -p "${nested_pid:-0}" 2>/dev/null || true)"
+check "unexpected ticket exit terminates nested implementers before stopping" "[ -n '$nested_pid' ] && [ -n '$ticket_pid' ] && [ $runner_rc -ne 0 ] && { [ -z '$nested_state' ] || [[ '$nested_state' = Z* ]]; } && [ \"\$(jq -r .status $E/run.json)\" = stopped ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ]"
+[ -z "$nested_pid" ] || kill -KILL "$nested_pid" 2>/dev/null || true
+
 echo "== heartbeat failures"
 unset FAKE
 setup; HBFAIL=always run

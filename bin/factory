@@ -129,6 +129,7 @@ Do not deploy, release or push." || return 1
 merge_main() {
   local id=$1 wt="$WORK/$1" logp="$EVIDENCE/logs/$1-merge" base
   base="$(git -C "$MAIN" rev-parse main)" || return 1
+  MERGED_MAIN="$base"
   stage_start "$id" merge || return 1
   if ! git -C "$wt" merge --no-edit "$base" >"$logp-git.log" 2>&1 8>&- 9>&-; then
     if [ -z "$(git -C "$wt" diff --name-only --diff-filter=U)" ]; then
@@ -150,9 +151,9 @@ PROMPT
 land() {
   local id=$1 br logp="$EVIDENCE/logs/$1-land"; br="$(branch_of "$1")"
   stage_start "$id" land || return 1
-  git -C "$MAIN" merge -q --ff-only "$br" >"$logp-git.log" 2>&1 8>&- 9>&- \
+  git -C "$MAIN" merge -q --ff-only "$br" >"$logp-git.log" 2>&1 7>&- 8>&- 9>&- \
     || { fail "$id" land "main cannot fast-forward to $br" "$logp-git.log"; return 1; }
-  (cd "$MAIN" && "$VERIFY" check) >"$logp-check.log" 2>&1 8>&- 9>&- \
+  (cd "$MAIN" && "$VERIFY" check) >"$logp-check.log" 2>&1 7>&- 8>&- 9>&- \
     || { touch "$EVIDENCE/halt"; fail "$id" land "check failed on main" "$logp-check.log"; return 1; }
   [ -z "$(git -C "$MAIN" status --porcelain)" ] \
     || { touch "$EVIDENCE/halt"; fail "$id" land "the check left uncommitted or untracked files on main" "$logp-check.log"; return 1; }
@@ -160,9 +161,9 @@ land() {
   heartbeat_alive "$id" || { touch "$EVIDENCE/halt"; return 1; }
   local f; f="$(file_of "$id")"
   { sed -i -E '0,/^(\**[Ss]tatus:\**[[:space:]]*).*/s//\1done/' "$f" \
-      && git -C "$MAIN" commit -q -m "Mark ticket $id done" -- "$(rel_file "$id")"; } >"$logp-done.log" 2>&1 8>&- 9>&- \
+      && git -C "$MAIN" commit -q -m "Mark ticket $id done" -- "$(rel_file "$id")"; } >"$logp-done.log" 2>&1 7>&- 8>&- 9>&- \
     || { touch "$EVIDENCE/halt"; fail "$id" land "cannot commit done status" "$logp-done.log"; return 1; }
-  { git -C "$MAIN" worktree remove --force "$WORK/$id" && git -C "$MAIN" branch -q -d "$br"; } >"$logp-clean.log" 2>&1 8>&- 9>&- \
+  { git -C "$MAIN" worktree remove --force "$WORK/$id" && git -C "$MAIN" branch -q -d "$br"; } >"$logp-clean.log" 2>&1 7>&- 8>&- 9>&- \
     || { touch "$EVIDENCE/halt"; fail "$id" land "cannot remove worktree or branch" "$logp-clean.log"; return 1; }
   heartbeat_alive "$id" || { touch "$EVIDENCE/halt"; return 1; }
   ticket_clear "$id" || { touch "$EVIDENCE/halt"; fail "$id" land "cannot clear the stage snapshot" ""; return 1; }
@@ -180,7 +181,13 @@ ticket_job() {
   (
     flock -x 9 || exit 1
     [ ! -f "$EVIDENCE/halt" ] || { fail "$id" land "ticket set is halted"; exit 1; }
-    merge_main "$id" && verify "$id" && heartbeat_alive "$id" && land "$id"
+    merge_main "$id" && verify "$id" && heartbeat_alive "$id" || exit 1
+    (
+      flock -x 7 || exit 1
+      [ "$(git -C "$MAIN" rev-parse main)" = "$MERGED_MAIN" ] \
+        || { fail "$id" land "main changed after verification"; exit 1; }
+      land "$id"
+    ) 7>"$(git -C "$MAIN" rev-parse --path-format=absolute --git-common-dir)/factory-landing.lock"
   ) 9>"$EVIDENCE/landing.lock"
 }
 

@@ -38,6 +38,7 @@ case "$p" in
     if { [ "${FAKE:-}" = conflict ] || [ "${FAKE:-}" = advance ]; } && [ "${PWD##*/}" = 01 ]; then
       (cd "$FAKE_MAIN" && echo main >main-change && if [ "$FAKE" = conflict ]; then echo main >shared.txt; fi && git add -A && git commit -qm Main)
     fi
+    [ "${REPAIR_BASE:-}" != 1 ] || rm -f base-bad
     echo built >"built-${PWD##*/}${SET_NAME:+-$SET_NAME}.txt"; [ "${FAKE:-}" = badcheck ] && touch bad; [ "${FAKE:-}" = breakverify ] && printf '#!/usr/bin/env bash\\nexit 1\\n' >"${BREAKPATH:-verify.sh}"; git add -A; git commit -qm Build ;;
   *"Fix every finding"*) printf '%s\n' "$p" | grep -oE '/[^ ]*-r[0-9]+-[0-9]+\.md' | xargs cat >>"$FAKE_STATE/fixer.in"; [ "${NO_FIX_COMMIT:-}" = 1 ] || { echo fix >>"built-${PWD##*/}${SET_NAME:+-$SET_NAME}.txt"; git add -A; git commit -qm Fix; } ;;
   *"Prove the ticket"*)
@@ -69,6 +70,9 @@ case "$p" in
 esac
 # Review: RV is a list of KEY=ACTION, KEY = skill/model/round. Default CLEAN. Actions: CLEAN FINDINGS NOVERDICT EDIT COMMIT.
 n=$(( $(cat "$FAKE_STATE/cnt-$skill-$model" 2>/dev/null || echo 0) + 1 )); echo $n >"$FAKE_STATE/cnt-$skill-$model"
+if [ -n "${WAIT_FIRST_LANDING:-}" ] && [ "${dir##*/}" = 02 ] && [ "$skill" = quality ]; then
+  while [ ! -e "$FAKE_STATE/landing-check" ]; do sleep 0.1; done
+fi
 if [ -n "${REVIEW_BARRIER:-}" ] && [ "$skill" = quality ]; then
   touch "$FAKE_STATE/quality-started"
   while [ ! -e "$FAKE_STATE/quality-release" ]; do sleep 0.1; done
@@ -93,6 +97,13 @@ X
 cat >"$T/bin/sleep" <<'X'
 #!/usr/bin/env bash
 if [ -n "${MEM_ACK_FILE:-}" ] && [ "$1" = 7 ]; then touch "$MEM_ACK_FILE"; fi
+if [ -n "${HB_CAPTURE:-}" ] && [ "$1" = 1 ]; then
+  echo "$PPID" >"$FAKE_STATE/heartbeat-pid"
+  if [ "$HB_CAPTURE" = barrier ]; then
+    while [ ! -e "$FAKE_STATE/heartbeat-release" ]; do /usr/bin/sleep 0.05; done
+    exit 0
+  fi
+fi
 exec /usr/bin/sleep "$@"
 X
 # mv shim: HBFAIL=always fails every heartbeat write; trip fails after hbtrip exists and touches hbfailed; HBFAIL=later fails every one after the first.
@@ -135,7 +146,7 @@ ok=1; check() { if eval "$2"; then echo "  ok: $1"; else echo "  FAIL: $1"; ok=0
 run() { (cd "$T/proj" && "${F[@]}" run "${1:-$S}") >"$T/run.log" 2>&1; rc=$?; }
 
 echo "== happy path"
-unset FAKE; setup; rm -f "$T/main-checked"; run
+unset FAKE; setup; rm -f "$T/main-checked" "$T/heartbeat-pid"; HB_CAPTURE=1 run
 check "exit 0" "[ $rc -eq 0 ]"
 check "01 done" "[ \"\$(st 01)\" = done ]"
 check "02 runs after its blocker" "[ \"\$(st 02)\" = done ]"
@@ -147,8 +158,9 @@ check "worktree and branch removed" "[ -z \"\$(git -C $T/proj branch --list 'tic
 check "evidence ignored by git" "[ -d $E ] && git -C $T/proj check-ignore -q $S/factory/run.json"
 check "run stopped" "[ \"\$(jq -r .status $E/run.json)\" = stopped ]"
 check "heartbeat written" "[ -s $E/heartbeat ]"
-heartbeat_before="$(cat "$E/heartbeat")"; /usr/bin/sleep 2
-check "heartbeat stops changing after the run" "[ \"\$(cat $E/heartbeat)\" = '$heartbeat_before' ]"
+heartbeat_before="$(cat "$E/heartbeat")"; heartbeat_pid="$(cat "$T/heartbeat-pid" 2>/dev/null)"
+heartbeat_state="$(ps -o stat= -p "${heartbeat_pid:-0}" 2>/dev/null || true)"
+check "heartbeat writer has stopped after the run" "[ -n '$heartbeat_pid' ] && { [ -z '$heartbeat_state' ] || [[ '$heartbeat_state' = Z* ]]; } && [ \"\$(cat $E/heartbeat)\" = '$heartbeat_before' ]"
 check "snapshot holds no done entry" "[ \"\$(jq -r '.\"01\" // \"none\"' $E/stage.json)\" = none ]"
 check "claude log has full output, md the final message" "grep -q '\"type\":\"result\"' $E/logs/01-build.log && [ \"\$(cat $E/logs/01-build.md)\" = ok ]"
 check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"verify\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
@@ -214,7 +226,15 @@ git add -A; git commit -qm barrier
 for _ in $(seq 100); do [ -e "$T/landing-check" ] && break; sleep 0.1; done
 kill -TERM "$runner"; wait "$runner" || true
 check "interruption during main check halts and records failure" "[ -f $E/halt ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ] && [ \"\$(jq -r .halted $E/run.json)\" = true ]"
-(cd "$T/proj" && "${F[@]}" retry "$S" 01); run
+(cd "$T/proj" && "${F[@]}" retry "$S" 01)
+check "retry retires the unfinished landing record" "[ ! -e $E/landing-01 ]"
+(cd "$T/work/proj/feat/01" && echo repair >repair && git add repair && git commit -qm Repair)
+rm -f "$T/quality-started" "$T/quality-release"
+(cd "$T/proj" && REVIEW_BARRIER=1 exec "${F[@]}" run "$S") >"$T/retry-review-interrupt.log" 2>&1 & runner=$!
+for _ in $(seq 100); do [ -e "$T/quality-started" ] && break; sleep 0.1; done
+kill -TERM "$runner"; wait "$runner" || true
+check "interrupting a fresh review after retry does not halt the set" "[ -e $T/quality-started ] && [ ! -e $E/halt ] && [ \"\$(jq -r '.\"01\".state // \"none\"' $E/stage.json)\" = none ]"
+run
 check "retry completes an interrupted landing without rebuilding" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
 setup; rm -f "$T/landing-check" "$T/landing-release" "$T/landing-pid"
 sed -i '3i if [ -n "${LAND_BARRIER:-}" ] && [ -n "$landed" ]; then echo "$BASHPID" >"$FAKE_STATE/landing-pid"; touch "$FAKE_STATE/landing-check"; while [ ! -e "$FAKE_STATE/landing-release" ]; do sleep 0.1; done; fi' .claude/skills/v/verify.sh
@@ -226,6 +246,20 @@ landing_group="$(ps -o pgid= -p "${landing_pid:-0}" | tr -d ' ')"
 [ -z "$landing_group" ] || kill -KILL -- "-$landing_group" 2>/dev/null || true
 wait "$runner"; runner_rc=$?
 check "unexpected ticket exit during main check halts before dependent landing" "[ -n '$landing_group' ] && [ $runner_rc -ne 0 ] && [ -f $E/halt ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ] && [ \"\$(st 02)\" = ready-for-agent ] && [ \"\$(jq -r .halted $E/run.json)\" = true ]"
+setup; rm -f "$T/landing-check" "$T/landing-release" "$T/landing-pid"
+sed -i 's/Blocked by:\*\* 01/Blocked by:** None/' .scratch/feat/issues/02-u.md
+sed -i '3i if [ -n "${LAND_BARRIER:-}" ] && [ -n "$landed" ]; then echo "$BASHPID" >"$FAKE_STATE/landing-pid"; touch "$FAKE_STATE/landing-check"; while [ ! -e "$FAKE_STATE/landing-release" ]; do sleep 0.1; done; fi' .claude/skills/v/verify.sh
+git add -A; git commit -qm barrier
+(cd "$T/proj" && LAND_BARRIER=1 WAIT_FIRST_LANDING=1 exec "${F[@]}" run "$S") >"$T/landing-race.log" 2>&1 & runner=$!
+for _ in $(seq 200); do [ -s "$T/landing-pid" ] && [ -f "$E/timeline.jsonl" ] && jq -se 'any(.[]; .ticket == "02" and .stage == "quality" and .outcome == "clean")' "$E/timeline.jsonl" >/dev/null 2>&1 && break; sleep 0.1; done
+landing_pid="$(cat "$T/landing-pid" 2>/dev/null)"
+landing_group="$(ps -o pgid= -p "${landing_pid:-0}" | tr -d ' ')"
+kill -STOP "$runner"
+[ -z "$landing_group" ] || kill -KILL -- "-$landing_group" 2>/dev/null || true
+for _ in $(seq 100); do [ -f "$E/halt" ] && break; sleep 0.1; done
+check "waiting ticket detects an interrupted landing before the scheduler resumes" "[ -n '$landing_group' ] && [ -f $E/halt ] && [ \"\$(st 02)\" = ready-for-agent ]"
+kill -CONT "$runner"; wait "$runner" || true
+check "independent ticket never lands after an interrupted landing" "[ \"\$(st 02)\" = ready-for-agent ] && [ -f $E/halt ]"
 setup; rm -f "$T/status-committed" "$T/status-release"
 printf '#!/usr/bin/env bash\nif [ "$(git log -1 --format=%%s)" = "Mark ticket 01 done" ]; then touch "$FAKE_STATE/status-committed"; while [ ! -e "$FAKE_STATE/status-release" ]; do sleep 0.1; done; fi\n' >.git/hooks/post-commit
 chmod +x .git/hooks/post-commit
@@ -237,16 +271,17 @@ check "interruption after status commit halts with worktree retained" "[ -f $E/h
 check "retry cleans up the completed ticket before continuing" "[ $rc -eq 0 ] && [ ! -d $T/work/proj/feat/01 ] && ! git -C $T/proj show-ref --verify --quiet refs/heads/ticket/feat-01 && [ \"\$(st 02)\" = done ]"
 
 echo "== heartbeat after a killed factory"
-setup; rm -f "$T/nested-pid" "$T/nested-release"
-(cd "$T/proj" && NESTED=1 exec "${F[@]}" run "$S") >"$T/killed-factory.log" 2>&1 & runner=$!
-for _ in $(seq 100); do [ -s "$T/nested-pid" ] && [ -s "$E/heartbeat" ] && break; sleep 0.1; done
+setup; rm -f "$T/nested-pid" "$T/nested-release" "$T/heartbeat-pid" "$T/heartbeat-release"
+(cd "$T/proj" && NESTED=1 HB_CAPTURE=barrier exec "${F[@]}" run "$S") >"$T/killed-factory.log" 2>&1 & runner=$!
+for _ in $(seq 100); do [ -s "$T/nested-pid" ] && [ -s "$T/heartbeat-pid" ] && break; sleep 0.1; done
 nested_pid="$(cat "$T/nested-pid" 2>/dev/null)"
 ticket_group="$(ps -o pgid= -p "${nested_pid:-0}" | tr -d ' ')"
 kill -KILL "$runner"; wait "$runner" 2>/dev/null || true
-/usr/bin/sleep 2
+touch "$T/heartbeat-release"
+heartbeat_pid="$(cat "$T/heartbeat-pid" 2>/dev/null)"
+for _ in $(seq 100); do heartbeat_state="$(ps -o stat= -p "${heartbeat_pid:-0}" 2>/dev/null || true)"; { [ -z "$heartbeat_state" ] || [[ "$heartbeat_state" = Z* ]]; } && break; sleep 0.1; done
 heartbeat_after_kill="$(cat "$E/heartbeat")"
-/usr/bin/sleep 2
-check "heartbeat stops after the factory is killed" "[ -n '$nested_pid' ] && [ \"\$(cat $E/heartbeat)\" = '$heartbeat_after_kill' ]"
+check "heartbeat writer stops after the factory is killed" "[ -n '$heartbeat_pid' ] && { [ -z '$heartbeat_state' ] || [[ '$heartbeat_state' = Z* ]]; } && [ \"\$(cat $E/heartbeat)\" = '$heartbeat_after_kill' ]"
 [ -z "$ticket_group" ] || kill -KILL -- "-$ticket_group" 2>/dev/null || true
 
 echo "== unexpected ticket shell exit"
@@ -317,6 +352,12 @@ check "several reviewers: fixer receives findings from each reviewer" "[ $rc -eq
 echo "== role override uses codex"
 setup; IMPLEMENTER=codex:gpt-x:low run
 check "codex ran with model and effort" "grep -q 'codex.*-m gpt-x.*model_reasoning_effort=\"low\"' $T/cli.log && [ \"\$(st 01)\" = done ]"
+
+echo "== fresh build repairs a failing base check"
+setup; touch base-bad; sed -i 's/\[ ! -f bad \]/[ ! -f bad ] \&\& [ ! -f base-bad ]/' .claude/skills/v/verify.sh
+git add -A; git commit -qm broken-base
+REPAIR_BASE=1 run
+check "fresh implementer can repair a failing base check" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ]"
 
 echo "== failures"
 for FAKE in nocommit dirty badcheck crash; do

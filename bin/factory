@@ -150,11 +150,11 @@ build() {
     if git -C "$MAIN" show-ref --verify --quiet "refs/heads/$br"; then
       git -C "$MAIN" worktree add -q "$wt" "$br" >"$logp" 2>&1 6>&- 7>&- 8>&- \
         || { fail "$id" build "cannot reuse worktree $wt on $br" "$logp"; return 1; }
+      settled "$id" build "$EVIDENCE/logs/$id-build" 0 || return 1
     else
       git -C "$MAIN" worktree add -q -b "$br" "$wt" main >"$logp" 2>&1 6>&- 7>&- 8>&- \
         || { fail "$id" build "cannot create worktree $wt on $br" "$logp"; return 1; }
     fi
-    settled "$id" build "$EVIDENCE/logs/$id-build" 0 || return 1
   fi
   stage_start "$id" build || return 1
   if [ "$(commits_ahead "$id")" -gt 0 ] || build_completed "$id"; then
@@ -175,7 +175,10 @@ cmd_retry() {
   for id in "$@"; do
     [ "$(snap_state "$id")" = failed ] || die "$id is not a failed ticket"
   done
-  for id in "$@"; do ticket_clear "$id" || die "cannot clear failure for $id"; done
+  for id in "$@"; do
+    if ! is_done "$id"; then rm -f "$EVIDENCE/landing-$id" || die "cannot clear landing for $id"; fi
+    ticket_clear "$id" || die "cannot clear failure for $id"
+  done
   rm -f "$EVIDENCE/halt" || die "cannot clear halt"
   if [ -f "$EVIDENCE/run.json" ]; then
     jq '.halted = false' "$EVIDENCE/run.json" | atomic "$EVIDENCE/run.json" || die "cannot update run state"
@@ -275,6 +278,7 @@ land() {
     flock -xn 6 || { fail "$id" land "main checkout is busy"; exit 1; }
     [ "$(git -C "$MAIN" rev-parse main)" = "$MERGED_MAIN" ] \
       || { fail "$id" land "main changed after verification"; exit 1; }
+    [ ! -f "$EVIDENCE/halt" ] || { fail "$id" land "ticket set is halted"; exit 1; }
     touch "$EVIDENCE/landing-$id" || { fail "$id" land "cannot record landing"; exit 1; }
     git -C "$MAIN" merge -q --ff-only "$br" >"$logp-git.log" 2>&1 6>&- 7>&- 8>&- \
       || { rm -f "$EVIDENCE/landing-$id"; fail "$id" land "main cannot fast-forward to $br" "$logp-git.log"; exit 1; }
@@ -309,6 +313,7 @@ ticket_job() {
   # Landing: one ticket of this set at a time, so main cannot move between merge, verification and fast-forward.
   (
     flock -x 7 || exit 1
+    if compgen -G "$EVIDENCE/landing-*" >/dev/null; then touch "$EVIDENCE/halt"; fi
     [ ! -f "$EVIDENCE/halt" ] || { fail "$id" land "ticket set is halted"; exit 1; }
     merge_main "$id" && verify "$id" && heartbeat_alive "$id" || exit 1
     land "$id"

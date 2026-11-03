@@ -16,7 +16,7 @@ HEARTBEAT_SECS="${HEARTBEAT_SECS:-10}"
 MEM_MIN_KIB="${MEM_MIN_KIB:-2097152}"      # a new ticket waits while free memory is under 2 GiB, unless nothing runs
 MEM_POLL_SECS="${MEM_POLL_SECS:-5}"
 MEMINFO="${MEMINFO:-/proc/meminfo}"
-MAX_ROUNDS=5
+MAX_ROUNDS=15
 # Non-interactive shells on Berry lack the agent CLIs and Node. Appended, so earlier entries win.
 export PATH="$PATH:/home/berry/.local/bin:/home/berry/.nvm/versions/node/v26.5.0/bin"
 # Berry has no git identity configured; agents and landings commit as the identity Berry's history already uses.

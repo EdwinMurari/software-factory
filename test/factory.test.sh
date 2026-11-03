@@ -364,8 +364,8 @@ for action in EXTRA DUPLICATE; do
 done
 setup; RV="review/$M/1=FINDINGS" NO_FIX_COMMIT=1 run
 check "fixer must commit its changes" "[ $rc -ne 0 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'fixer made no commit'"
-setup; RV="review/$M/1=FINDINGS review/$M/2=FINDINGS review/$M/3=FINDINGS review/$M/4=FINDINGS review/$M/5=FINDINGS" run
-check "findings after 5 rounds fail the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + (.round|tostring)' $E/stage.json)\" = failed5 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q '5 rounds' && [ \$(git -C $T/proj log --all --format=%s | grep -c '^Fix$') = 4 ]"
+setup; RV="$(for r in $(seq 1 15); do printf "review/%s/%s=FINDINGS " "$M" "$r"; done)" run
+check "findings after 15 rounds fail the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + (.round|tostring)' $E/stage.json)\" = failed15 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q '15 rounds' && [ \$(git -C $T/proj log --all --format=%s | grep -c '^Fix$') = 14 ]"
 setup; REVIEWERS="codex:m1 codex:m2" RV="review/m2/1=FINDINGS" run
 check "several reviewers: one with findings makes the round not clean; fixer gets both reviews" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && grep -q FINDING-m2-review-r1 $T/fixer.in && grep -q 'no findings' $T/fixer.in && [ \"\$(grep -c '^codex.* -C [^ ]*/01 ' $T/cli.log)\" = 6 ]"
 

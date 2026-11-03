@@ -14,7 +14,7 @@ The user wants that simple orchestrator as the software factory for every projec
 
 The user designs work in a normal session: brainstorm, `grill-with-docs`, `to-spec`, then `to-tickets`. Once the tickets and their order are agreed, the software-factory skill starts the factory on that ticket set, detached on Berry. From then on the factory runs with no user input.
 
-The factory is one script, rewritten from the stock-analyst orchestrator and made general. For each ready ticket it does build, review, quality, verify and land. Upstream skills own every agent instruction. The factory only chooses which skill an agent uses, in which worktree, and what counts as done.
+The factory is one script, rewritten from the stock-analyst orchestrator and made general. For each ready ticket it does build, review, quality, tests, verify and land. Upstream skills own every agent instruction. The factory only chooses which skill an agent uses, in which worktree, and what counts as done.
 
 The run viewer reads ticket sets straight from each project, where the Matt Pocock skills keep them. It draws the tickets as a dependency graph and shows each ticket's state and stage, live.
 
@@ -54,7 +54,7 @@ The run viewer reads ticket sets straight from each project, where the Matt Poco
 
 ### Review loops
 
-24. As the user, I want each ticket to pass a `code-review` loop and then a `thermo-nuclear-code-quality-review` loop, so that both spec fit and code quality are checked.
+24. As the user, I want each ticket to pass a `code-review` loop, a `thermo-nuclear-code-quality-review` loop and then a test review loop, so that spec fit, code quality and test value are checked.
 25. As the user, I want every review round to use a fresh reviewer, so that each review is independent of the code's author and of earlier rounds.
 26. As the user, I want reviewers to review only and never edit, so that review and fix stay separate.
 27. As the user, I want a reviewer that changes the worktree to fail the ticket, so that the rule is enforced.
@@ -136,6 +136,7 @@ The run viewer reads ticket sets straight from each project, where the Matt Poco
 - **Build:** create or reuse the ticket's branch and worktree from main. A fresh implementer implements the ticket in full and commits. Skip if the branch already has commits.
 - **Review:** a review loop with the `code-review` skill against main.
 - **Quality:** a review loop with the `thermo-nuclear-code-quality-review` skill.
+- **Tests:** a review loop with a short inline instruction, not a skill. It reports tautological, duplicate or timing-bound tests, tests for edge cases the ticket does not ask for, and acceptance criteria with no test. The implementer prompt carries the same rule: test only the behaviour the acceptance criteria name, one test per behaviour, through the highest seam.
 - **Land:** take the ticket set's landing lock. Merge main into the branch, with the merger resolving any conflicts. A fresh implementer then proves the ticket with the project's verify skill, fixing what fails. Fast-forward main, run the check on main, set `Status: done`, commit, and remove the worktree and branch.
 - After every writing step (build, fix, merge, verify) the worktree must be clean and the verify skill's fast check must pass, or the ticket fails.
 - A review loop runs at most 15 rounds. Each round: all reviewers run in parallel, read-only. A reviewer that changes HEAD or the worktree fails the ticket. Each reviewer must end with exactly one `VERDICT: CLEAN` or `VERDICT: FINDINGS` line. A missing verdict fails the ticket. The round is clean when every reviewer is clean. Otherwise a fresh implementer fixes all findings from all reviewers.

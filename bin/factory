@@ -4,7 +4,7 @@
 #   factory status .scratch/<feature>   exit 0: every ticket done; 1: a ticket failed or the set is halted; 3: work remains
 #   factory retry .scratch/<feature> <id>...
 # Upstream skills own every agent instruction. This script only picks the skill, the worktree and what counts as done.
-# Each ticket passes a code-review loop, then a thermo-nuclear-code-quality-review loop, before verification.
+# Each ticket passes a code-review loop, a thermo-nuclear-code-quality-review loop, then a test review loop, before verification.
 # Roles are cli:model[:effort]. Env overrides: IMPLEMENTER, REVIEWERS (space-separated list), MERGER.
 set -euo pipefail
 
@@ -128,6 +128,8 @@ write_step() {
 Use poteto mode. $3
 The ticket is $(rel_file "$id") and the spec is $SET/spec.md. Work in this worktree, on branch $(branch_of "$id").
 Run tests on this host with $VERIFY test, and make $VERIFY check pass.
+Test only the behaviour the ticket's acceptance criteria name, one test per behaviour, through the highest seam.
+Write no tautological tests: none that restate the code or check a mock, a constant or markup structure.
 Commit your work on $(branch_of "$id"). Do not merge, push, touch main or other worktrees, or edit the ticket's Status line.
 PROMPT
   settled "$id" "$2" "$logp" "$round" || return 1
@@ -226,10 +228,10 @@ cmd_retry() {
   fi
 }
 
-# review_round ID STAGE SKILL ROUND: fresh read-only reviewers in parallel. Returns 0 clean, 2 findings, 1 failed.
+# review_round ID STAGE TASK ROUND: fresh read-only reviewers in parallel. Returns 0 clean, 2 findings, 1 failed.
 # REVIEWS holds the log paths (without extension) of this round's reviewers.
 review_round() {
-  local id=$1 stage=$2 skill=$3 round=$4 wt="$WORK/$1" head ref n=0 role logp i failed_log='' findings=0 pids=() v
+  local id=$1 stage=$2 task=$3 round=$4 wt="$WORK/$1" head ref n=0 role logp i failed_log='' findings=0 pids=() v
   REVIEWS=()
   stage_start "$id" "$stage" "$round" || return 1
   head="$(git -C "$wt" rev-parse HEAD)"
@@ -237,7 +239,7 @@ review_round() {
   for role in $REVIEWERS; do
     n=$((n + 1)); logp="$EVIDENCE/logs/$id-$stage-r$round-$n"; REVIEWS+=("$logp")
     agent "$role" "$wt" "$logp" <<PROMPT &
-Use the $skill skill. Review branch $(branch_of "$id") against the fixed point main (git diff main...HEAD).
+$task Review branch $(branch_of "$id") against the fixed point main (git diff main...HEAD).
 The originating spec is ticket $(rel_file "$id"), within the wider spec $SET/spec.md.
 Report every finding with its file, line and the fix you expect. Only review: do not edit files, commit or run fixes.
 End your final message with exactly one line: VERDICT: CLEAN if there are no findings, or VERDICT: FINDINGS.
@@ -265,12 +267,12 @@ PROMPT
   return 2
 }
 
-# review_loop ID STAGE SKILL: review rounds, each followed by a fresh fixer, until every reviewer is clean.
+# review_loop ID STAGE TASK: review rounds, each followed by a fresh fixer, until every reviewer is clean.
 review_loop() {
-  local id=$1 stage=$2 skill=$3 round rc
+  local id=$1 stage=$2 task=$3 round rc
   marker_passed "$id" "$stage" && return 0
   for round in $(seq 1 "$MAX_ROUNDS"); do
-    rc=0; review_round "$id" "$stage" "$skill" "$round" || rc=$?
+    rc=0; review_round "$id" "$stage" "$task" "$round" || rc=$?
     case $rc in 0) mark_passed "$id" "$stage"; return $? ;; 2) ;; *) return 1 ;; esac
     if [ "$round" -eq "$MAX_ROUNDS" ]; then
       fail "$id" "$stage" "findings remain after $MAX_ROUNDS rounds" "${REVIEWS[0]}.md" "$round"; return 1
@@ -356,8 +358,9 @@ heartbeat_alive() {
 }
 ticket_job() {
   local id=$1
-  build "$id" && review_loop "$id" review code-review \
-    && review_loop "$id" quality thermo-nuclear-code-quality-review || return 1
+  build "$id" && review_loop "$id" review "Use the code-review skill." \
+    && review_loop "$id" quality "Use the thermo-nuclear-code-quality-review skill." \
+    && review_loop "$id" tests "Review only the tests in this diff, against the ticket's acceptance criteria. Report a test that restates the code, checks a mock, a constant or markup structure instead of behaviour, duplicates another test, depends on timing the ticket does not require, or covers an edge case the ticket does not ask for. Report a missing test only for an acceptance criterion with no test. Prefer removing a test to adding one." || return 1
   # Landing: one ticket of this set at a time, so main cannot move between merge, verification and fast-forward.
   (
     flock -x 7 || exit 1

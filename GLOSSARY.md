@@ -20,7 +20,7 @@ One invocation of the factory over one ticket set. A later run resumes the same 
 _Avoid_: Job, instance, pipeline
 
 **Stage**:
-Where a ticket is in its path: build, review, quality, verify or land.
+Where a ticket is in its path: build, review, quality, tests, verify or land.
 _Avoid_: Step, phase
 
 **Review loop**:

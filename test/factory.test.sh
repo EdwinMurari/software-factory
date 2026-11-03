@@ -66,6 +66,7 @@ case "$p" in *"Implement the ticket"*) cd "$dir" && echo built >"built-$(basenam
 case "$p" in
   *"Use the code-review skill"*) skill=review ;;
   *"Use the thermo-nuclear-code-quality-review skill"*) skill=quality ;;
+  *"Review only the tests"*) skill=tests ;;
   *) echo ok >"$out"; exit 0 ;;
 esac
 # Review: RV is a list of KEY=ACTION, KEY = skill/model/round. Default CLEAN. Actions: CLEAN FINDINGS NOVERDICT EDIT COMMIT.
@@ -342,9 +343,9 @@ check "root skill: a branch that breaks verify.sh never reaches main" "[ $rc -ne
 
 echo "== review loops"
 M=gpt-6.1-sol
-setup; RV="review/$M/1=FINDINGS quality/$M/1=FINDINGS" run
-check "both loops pass after a fix, in order, then the ticket lands" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Fix$') = 2 ]"
-check "timeline: 01 review rounds 1-2 before quality rounds 1-2 before merge and verify" "[ \"\$(jq -rs 'map(select(.ticket == \"01\" and .outcome != \"started\") | .stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'build:0:passed review:1:findings review:2:clean quality:1:findings quality:2:clean merge:0:passed verify:0:passed land:0:passed' ]"
+setup; RV="review/$M/1=FINDINGS quality/$M/1=FINDINGS tests/$M/1=FINDINGS" run
+check "all three loops pass after a fix, in order, then the ticket lands" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Fix$') = 3 ]"
+check "timeline: 01 review, quality and tests rounds 1-2 in order before merge and verify" "[ \"\$(jq -rs 'map(select(.ticket == \"01\" and .outcome != \"started\") | .stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'build:0:passed review:1:findings review:2:clean quality:1:findings quality:2:clean tests:1:findings tests:2:clean merge:0:passed verify:0:passed land:0:passed' ]"
 check "snapshot showed the loop and round while reviewing" "[ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $T/snap-review-1-$M)\" = runningreview1 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-review-2-$M)\" = review2 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-quality-2-$M)\" = quality2 ]"
 setup; RV="review/$M/1=EDIT" run
 check "reviewer that edits the worktree fails the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $E/stage.json)\" = failedreview1 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'changed HEAD or the worktree'"
@@ -367,7 +368,7 @@ check "fixer must commit its changes" "[ $rc -ne 0 ] && jq -r '.\"01\".reason' $
 setup; RV="$(for r in $(seq 1 15); do printf "review/%s/%s=FINDINGS " "$M" "$r"; done)" run
 check "findings after 15 rounds fail the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + (.round|tostring)' $E/stage.json)\" = failed15 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q '15 rounds' && [ \$(git -C $T/proj log --all --format=%s | grep -c '^Fix$') = 14 ]"
 setup; REVIEWERS="codex:m1 codex:m2" RV="review/m2/1=FINDINGS" run
-check "several reviewers: one with findings makes the round not clean; fixer gets both reviews" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && grep -q FINDING-m2-review-r1 $T/fixer.in && grep -q 'no findings' $T/fixer.in && [ \"\$(grep -c '^codex.* -C [^ ]*/01 ' $T/cli.log)\" = 6 ]"
+check "several reviewers: one with findings makes the round not clean; fixer gets both reviews" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && grep -q FINDING-m2-review-r1 $T/fixer.in && grep -q 'no findings' $T/fixer.in && [ \"\$(grep -c '^codex.* -C [^ ]*/01 ' $T/cli.log)\" = 8 ]"
 
 setup; REVIEWERS="codex:m1 codex:m2" RV="review/m1/1=FINDINGS review/m2/1=FINDINGS" run
 check "several reviewers: fixer receives findings from each reviewer" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && grep -q FINDING-m1-review-r1 $T/fixer.in && grep -q FINDING-m2-review-r1 $T/fixer.in"

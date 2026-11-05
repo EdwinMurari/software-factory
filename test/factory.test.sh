@@ -2,7 +2,7 @@
 # Tests for bin/factory with fake claude and codex on PATH. Usage: factory.test.sh [FACTORY_SCRIPT]
 set -uo pipefail
 SRC="$(readlink -f "${1:-$(dirname "$0")/../bin/factory}")"
-T="$(mktemp -d)"
+T="$(cd "$(mktemp -d)" && pwd -P)"   # physical, as git reports it (macOS /var is a symlink)
 p1= p2=
 cleanup_children() {
   local pid
@@ -18,6 +18,11 @@ cleanup_children() {
 trap 'cleanup_children; rm -rf "$T"' EXIT
 trap 'exit 1' INT TERM
 mkdir -p "$T/bin" "$T/projects"
+# sed_in FILE SED-ARGS...: edit FILE in place and keep its mode. GNU and BSD sed disagree on in-place flags.
+sed_in() { local f=$1 tmp; shift; tmp="$(mktemp)"; sed "$@" "$f" >"$tmp" && cat "$tmp" >"$f"; rm -f "$tmp"; }
+# insert_at FILE LINE TEXT: put TEXT before line LINE, taken literally.
+insert_at() { local tmp; tmp="$(mktemp)"; TEXT=$3 awk -v n="$2" 'NR == n { print ENVIRON["TEXT"] } { print }' "$1" >"$tmp" && cat "$tmp" >"$1"; rm -f "$tmp"; }
+export REAL_SLEEP; REAL_SLEEP="$(command -v sleep)"
 # Fakes act from the prompt on stdin and from the FAKE switch. Both log which CLI ran.
 cat >"$T/bin/claude" <<'X'
 #!/usr/bin/env bash
@@ -39,7 +44,7 @@ case "$p" in
       (cd "$FAKE_MAIN" && echo main >main-change && if [ "$FAKE" = conflict ]; then echo main >shared.txt; fi && git add -A && git commit -qm Main)
     fi
     [ "${REPAIR_BASE:-}" != 1 ] || rm -f base-bad
-    echo built >"built-${PWD##*/}${SET_NAME:+-$SET_NAME}.txt"; [ "${FAKE:-}" = badcheck ] && touch bad; [ "${FAKE:-}" = breakverify ] && printf '#!/usr/bin/env bash\\nexit 1\\n' >"${BREAKPATH:-verify.sh}"; git add -A; git commit -qm Build ;;
+    echo built >"built-${PWD##*/}${SET_NAME:+-$SET_NAME}.txt"; [ "${FAKE:-}" = badcheck ] && touch bad; [ "${FAKE:-}" = breakverify ] && printf '#!/usr/bin/env bash\nexit 1\n' >"${BREAKPATH:-verify.sh}"; git add -A; git commit -qm Build ;;
   *"Fix every finding"*) printf '%s\n' "$p" | grep -oE '/[^ ]*-r[0-9]+-[0-9]+\.md' | xargs cat >>"$FAKE_STATE/fixer.in"; [ "${NO_FIX_COMMIT:-}" = 1 ] || { echo fix >>"built-${PWD##*/}${SET_NAME:+-$SET_NAME}.txt"; git add -A; git commit -qm Fix; } ;;
   *"Prove the ticket"*)
     if [ "${FAKE:-}" = twosets ]; then
@@ -102,11 +107,11 @@ if [ -n "${MEM_ACK_FILE:-}" ] && [ "$1" = 7 ]; then touch "$MEM_ACK_FILE"; fi
 if [ -n "${HB_CAPTURE:-}" ] && [ "$1" = 1 ]; then
   echo "$PPID" >"$FAKE_STATE/heartbeat-pid"
   if [ "$HB_CAPTURE" = barrier ]; then
-    while [ ! -e "$FAKE_STATE/heartbeat-release" ]; do /usr/bin/sleep 0.05; done
+    while [ ! -e "$FAKE_STATE/heartbeat-release" ]; do "$REAL_SLEEP" 0.05; done
     exit 0
   fi
 fi
-exec /usr/bin/sleep "$@"
+exec "$REAL_SLEEP" "$@"
 X
 # mv shim: HBFAIL=always fails every heartbeat write; trip fails after hbtrip exists and touches hbfailed; HBFAIL=later fails every one after the first.
 cat >"$T/bin/mv" <<'X'
@@ -169,7 +174,7 @@ check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != n
 check "default role is claude sonnet" "grep -q 'claude.*claude-sonnet-5-5' $T/cli.log"
 
 echo "== scheduling and status"
-setup; sed -i 's/Blocked by:\*\* 01/Blocked by:** None/' .scratch/feat/issues/02-u.md
+setup; sed_in .scratch/feat/issues/02-u.md 's/Blocked by:\*\* 01/Blocked by:** None/'
 printf '# 04: fourth\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/04-x.md
 git add -A; git commit -qm parallel
 rm -f "$T"/started-* "$T/release"
@@ -182,7 +187,7 @@ check "status shows running, ready and not for agent" "[ $status_rc -eq 3 ] && g
 touch "$T/release"; wait "$runner" || true
 
 setup; rm -f "$T"/started-* "$T/release"; printf 'MemAvailable: 0 kB\n' >"$T/meminfo"; rm -f "$T/mem-checked"
-sed -i 's/Blocked by:\*\* 01/Blocked by:** None/' .scratch/feat/issues/02-u.md
+sed_in .scratch/feat/issues/02-u.md 's/Blocked by:\*\* 01/Blocked by:** None/'
 git add -A; git commit -qm memory
 (cd "$T/proj" && BARRIER=1 MEMINFO="$T/meminfo" MEM_MIN_KIB=2097152 MEM_ACK_FILE="$T/mem-checked" MEM_POLL_SECS=7 "${F[@]}" run "$S") >"$T/memory.log" 2>&1 & runner=$!
 for _ in $(seq 100); do [ -e "$T/started-01" ] && break; sleep 0.1; done
@@ -232,7 +237,7 @@ check "Git failure after moving main retains recovery and halts" "[ $rc -ne 0 ] 
 
 echo "== interruption during landing"
 setup; rm -f "$T/landing-check" "$T/landing-release"
-sed -i '3i if [ -n "${LAND_BARRIER:-}" ] && [ -n "$landed" ]; then touch "$FAKE_STATE/landing-check"; while [ ! -e "$FAKE_STATE/landing-release" ]; do sleep 0.1; done; fi' .claude/skills/v/verify.sh
+insert_at .claude/skills/v/verify.sh 3 'if [ -n "${LAND_BARRIER:-}" ] && [ -n "$landed" ]; then touch "$FAKE_STATE/landing-check"; while [ ! -e "$FAKE_STATE/landing-release" ]; do sleep 0.1; done; fi'
 git add -A; git commit -qm barrier
 (cd "$T/proj" && LAND_BARRIER=1 exec "${F[@]}" run "$S") >"$T/landing-interrupt.log" 2>&1 & runner=$!
 for _ in $(seq 100); do [ -e "$T/landing-check" ] && break; sleep 0.1; done
@@ -249,7 +254,7 @@ check "interrupting a fresh review after retry does not halt the set" "[ -e $T/q
 run
 check "retry completes an interrupted landing without rebuilding" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
 setup; rm -f "$T/landing-check" "$T/landing-release" "$T/landing-pid"
-sed -i '3i if [ -n "${LAND_BARRIER:-}" ] && [ -n "$landed" ]; then echo "$BASHPID" >"$FAKE_STATE/landing-pid"; touch "$FAKE_STATE/landing-check"; while [ ! -e "$FAKE_STATE/landing-release" ]; do sleep 0.1; done; fi' .claude/skills/v/verify.sh
+insert_at .claude/skills/v/verify.sh 3 'if [ -n "${LAND_BARRIER:-}" ] && [ -n "$landed" ]; then echo "$BASHPID" >"$FAKE_STATE/landing-pid"; touch "$FAKE_STATE/landing-check"; while [ ! -e "$FAKE_STATE/landing-release" ]; do sleep 0.1; done; fi'
 git add -A; git commit -qm barrier
 (cd "$T/proj" && LAND_BARRIER=1 exec "${F[@]}" run "$S") >"$T/landing-killed.log" 2>&1 & runner=$!
 for _ in $(seq 100); do [ -s "$T/landing-pid" ] && break; sleep 0.1; done
@@ -259,8 +264,8 @@ landing_group="$(ps -o pgid= -p "${landing_pid:-0}" | tr -d ' ')"
 wait "$runner"; runner_rc=$?
 check "unexpected ticket exit during main check halts before dependent landing" "[ -n '$landing_group' ] && [ $runner_rc -ne 0 ] && [ -f $E/halt ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ] && [ \"\$(st 02)\" = ready-for-agent ] && [ \"\$(jq -r .halted $E/run.json)\" = true ]"
 setup; rm -f "$T/landing-check" "$T/landing-release" "$T/landing-pid"
-sed -i 's/Blocked by:\*\* 01/Blocked by:** None/' .scratch/feat/issues/02-u.md
-sed -i '3i if [ -n "${LAND_BARRIER:-}" ] && [ -n "$landed" ]; then echo "$BASHPID" >"$FAKE_STATE/landing-pid"; touch "$FAKE_STATE/landing-check"; while [ ! -e "$FAKE_STATE/landing-release" ]; do sleep 0.1; done; fi' .claude/skills/v/verify.sh
+sed_in .scratch/feat/issues/02-u.md 's/Blocked by:\*\* 01/Blocked by:** None/'
+insert_at .claude/skills/v/verify.sh 3 'if [ -n "${LAND_BARRIER:-}" ] && [ -n "$landed" ]; then echo "$BASHPID" >"$FAKE_STATE/landing-pid"; touch "$FAKE_STATE/landing-check"; while [ ! -e "$FAKE_STATE/landing-release" ]; do sleep 0.1; done; fi'
 git add -A; git commit -qm barrier
 (cd "$T/proj" && LAND_BARRIER=1 WAIT_FIRST_LANDING=1 exec "${F[@]}" run "$S") >"$T/landing-race.log" 2>&1 & runner=$!
 for _ in $(seq 200); do [ -s "$T/landing-pid" ] && [ -f "$E/timeline.jsonl" ] && jq -se 'any(.[]; .ticket == "02" and .stage == "quality" and .outcome == "clean")' "$E/timeline.jsonl" >/dev/null 2>&1 && break; sleep 0.1; done
@@ -378,12 +383,12 @@ setup; IMPLEMENTER=codex:gpt-x:low run
 check "codex ran with model and effort" "grep -q 'codex.*-m gpt-x.*model_reasoning_effort=\"low\"' $T/cli.log && [ \"\$(st 01)\" = done ]"
 
 echo "== fresh build repairs a failing base check"
-setup; touch base-bad; sed -i 's/\[ ! -f bad \]/[ ! -f bad ] \&\& [ ! -f base-bad ]/' .claude/skills/v/verify.sh
+setup; touch base-bad; sed_in .claude/skills/v/verify.sh 's/\[ ! -f bad \]/[ ! -f bad ] \&\& [ ! -f base-bad ]/'
 git add -A; git commit -qm broken-base
 REPAIR_BASE=1 run
 check "fresh implementer can repair a failing base check" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ]"
 for reuse in branch worktree; do
-  setup; touch base-bad; sed -i 's/\[ ! -f bad \]/[ ! -f bad ] \&\& [ ! -f base-bad ]/' .claude/skills/v/verify.sh
+  setup; touch base-bad; sed_in .claude/skills/v/verify.sh 's/\[ ! -f bad \]/[ ! -f bad ] \&\& [ ! -f base-bad ]/'
   git add -A; git commit -qm broken-base
   git branch ticket/feat-01
   if [ "$reuse" = worktree ]; then mkdir -p "$T/work/proj/feat"; git worktree add -q "$T/work/proj/feat/01" ticket/feat-01; fi
@@ -442,7 +447,7 @@ check "lost fast-forward race retains branch without halting set" "[ $rc -ne 0 ]
 (cd "$T/proj" && "${F[@]}" retry "$S" 01); retry_rc=$?
 unset FAKE; run
 check "retry reuses the ticket branch and lands after the race" "[ $retry_rc -eq 0 ] && [ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ -f $T/proj/race.txt ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
-setup; sed -i 's/\[ ! -f bad \]/[ ! -f bad ] \&\& { [ -z "${MAINFAIL:-}" ] || [ -z "$landed" ]; }/' .claude/skills/v/verify.sh; git add -A; git commit -qm mainfail
+setup; sed_in .claude/skills/v/verify.sh 's/\[ ! -f bad \]/[ ! -f bad ] \&\& { [ -z "${MAINFAIL:-}" ] || [ -z "$landed" ]; }/'; git add -A; git commit -qm mainfail
 MAINFAIL=1 run
 check "failed check on main halts subsequent runs" "[ $rc -ne 0 ] && [ -f $E/halt ] && [ \"\$(st 01)\" = ready-for-agent ]"
 check "failed main check keeps its specific failure reason" "[ \"\$(jq -r '.\"01\".reason' $E/stage.json)\" = 'check failed on main' ]"
@@ -466,7 +471,7 @@ check "a new branch commit reruns both passed reviews" "[ $rc -eq 0 ] && [ \"\$(
 setup; FAKE=race VERIFY_COMMIT=1 run
 (cd "$T/proj" && "${F[@]}" retry "$S" 01); run
 check "a verification commit invalidates earlier reviews on retry" "[ $rc -eq 0 ] && [ \"\$(cat $T/cnt-review-$M)\" = 3 ] && [ \"\$(cat $T/cnt-quality-$M)\" = 3 ]"
-setup; sed -i 's/\[ ! -f bad \]/[ ! -f bad ] \&\& { [ -z "${MAINFAIL:-}" ] || [ -z "$landed" ]; }/' .claude/skills/v/verify.sh; git add -A; git commit -qm mainfail
+setup; sed_in .claude/skills/v/verify.sh 's/\[ ! -f bad \]/[ ! -f bad ] \&\& { [ -z "${MAINFAIL:-}" ] || [ -z "$landed" ]; }/'; git add -A; git commit -qm mainfail
 MAINFAIL=1 run
 (cd "$T/proj" && "${F[@]}" retry "$S" 01); retry_rc=$?
 check "retry clears the halt and updates the stopped run state" "[ $retry_rc -eq 0 ] && [ ! -f $E/halt ] && [ \"\$(jq -r .halted $E/run.json)\" = false ]"
@@ -483,10 +488,10 @@ echo "== concurrent ticket sets protect main"
 setup; rm -f "$T/verified-feat" "$T/verified-other" "$T/main-check" "$T/release-main" "$T/feat.rc" "$T/other.rc"
 mkdir -p .scratch/other/issues; echo spec >.scratch/other/spec.md
 printf '# 01: o\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/other/issues/01-o.md
-sed -i '3i if [ -n "${TWOSETS:-}" ] && [ -n "$landed" ]; then touch "$FAKE_STATE/main-check"; while [ ! -e "$FAKE_STATE/release-main" ]; do sleep 0.05; done; fi' .claude/skills/v/verify.sh
+insert_at .claude/skills/v/verify.sh 3 'if [ -n "${TWOSETS:-}" ] && [ -n "$landed" ]; then touch "$FAKE_STATE/main-check"; while [ ! -e "$FAKE_STATE/release-main" ]; do sleep 0.05; done; fi'
 git add -A; git commit -qm other
-SET_NAME=feat FAKE=twosets TWOSETS=1 setsid timeout -k 2s 45s bash -c 'bash "$1" run .scratch/feat >"$2/feat.log" 2>&1; echo $? >"$2/feat.rc"' _ "$SRC" "$T" & p1=$!
-SET_NAME=other FAKE=twosets TWOSETS=1 setsid timeout -k 2s 45s bash -c 'bash "$1" run .scratch/other >"$2/other.log" 2>&1; echo $? >"$2/other.rc"' _ "$SRC" "$T" & p2=$!
+SET_NAME=feat FAKE=twosets TWOSETS=1 perl -e 'use POSIX; setsid(); alarm shift; exec @ARGV' 45 bash -c 'bash "$1" run .scratch/feat >"$2/feat.log" 2>&1; echo $? >"$2/feat.rc"' _ "$SRC" "$T" & p1=$!
+SET_NAME=other FAKE=twosets TWOSETS=1 perl -e 'use POSIX; setsid(); alarm shift; exec @ARGV' 45 bash -c 'bash "$1" run .scratch/other >"$2/other.log" 2>&1; echo $? >"$2/other.rc"' _ "$SRC" "$T" & p2=$!
 for _ in $(seq 400); do [ -e "$T/main-check" ] && break; sleep 0.05; done
 checked_head="$(git -C "$T/proj" rev-parse main)"
 for _ in $(seq 100); do [ -e "$T/feat.rc" ] || [ -e "$T/other.rc" ] && break; sleep 0.05; done
@@ -533,7 +538,7 @@ lockprobe() {   # NAME: run once, then probe a second run while the background c
   unset BGPID BGREL
 }
 BGLOOP='{ for _ in $(seq 600); do [ -e "$BGREL" ] && break; sleep 0.1; done; } </dev/null >/dev/null 2>&1 & echo $! >"$BGPID"'
-setup; sed -i "2i [ -z \"\${BGCHECK:-}\" ] || { $BGLOOP; }" .claude/skills/v/verify.sh; git add -A; git commit -qm bg
+setup; insert_at .claude/skills/v/verify.sh 2 "[ -z \"\${BGCHECK:-}\" ] || { $BGLOOP; }"; git add -A; git commit -qm bg
 BGCHECK=1 lockprobe; unset BGCHECK
 check "background process from a check does not hold the run lock" "[ $alive -eq 1 ] && ! grep -q 'already has a run' $T/run2.log"
 setup; printf '#!/bin/sh\n[ -z "$BGHOOK" ] || { %s; }\n' "$BGLOOP" >.git/hooks/post-commit; chmod +x .git/hooks/post-commit
@@ -548,7 +553,9 @@ setup; printf '.scratch/feat/issues/04-x.md\n' >.gitignore; git add -A; git comm
 check "untracked ticket refused when run from the set folder" "[ $rc -ne 0 ] && grep -q '04-x.md is not committed' $T/run.log && [ -z \"\$(git -C $T/proj branch --list 'ticket/*')\" ]"
 setup; mkdir -p $E; echo 'not json' >$E/stage.json; run
 check "failed snapshot write fails the run, keeps the old snapshot, lands nothing" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(cat $E/stage.json)\" = 'not json' ]"
-setup; FACTORY_HOST_DIR=$T/nope run; check "wrong host refused" "[ $rc -ne 0 ] && grep -q 'on Berry' $T/run.log"
-check "preflight leaves no evidence" "[ ! -e $E/run.json ]"
+setup; mkdir .stfolder; run
+check "Syncthing copy outside the host project root refused, no evidence" "[ $rc -ne 0 ] && grep -q 'Syncthing copy' $T/run.log && [ ! -e $E ]"
+setup; mkdir .stfolder; FACTORY_HOST_DIR=$T run
+check "Syncthing folder inside the host project root runs" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ]"
 
 [ "$ok" = 1 ] && echo "ALL PASS" || { echo "SOME FAILED"; exit 1; }

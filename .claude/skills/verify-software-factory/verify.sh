@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check and test the software factory on Berry. Run from any checkout or worktree of this repository.
+# Check and test the software factory on Berry or on the Mac. Run from any checkout or worktree of this repository.
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$REPO"
@@ -28,7 +28,8 @@ cmd_check() {
 
 # evidence-dir [LABEL]: a new folder for proof, outside Syncthing.
 cmd_evidence_dir() {
-  local d="${WORK_ROOT:-/srv/appdata/berry/work}/software-factory/verify/$(date -u +%Y%m%dT%H%M%SZ)-${1:-proof}"
+  local root="${WORK_ROOT:-$([ -d /srv/appdata/berry ] && echo /srv/appdata/berry/work || echo "$HOME/.local/share/factory/work")}"
+  local d="$root/software-factory/verify/$(date -u +%Y%m%dT%H%M%SZ)-${1:-proof}"
   mkdir -p "$d"; echo "$d"
 }
 

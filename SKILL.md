@@ -7,4 +7,4 @@ description: Use when the user wants to design a ticket set and run the software
 
 Brainstorm the outcome with the user, then use `grill-with-docs`, `to-spec`, and `to-tickets`. Agree the tickets and their order with the user before starting the factory.
 
-On Berry, in the project's main checkout, start `factory run .scratch/<feature>` in a detached tmux session. Follow the run with `factory status .scratch/<feature>` or the viewer. After fixing a failure, use `factory retry .scratch/<feature> <id>...`.
+In the project's main checkout, start `factory run .scratch/<feature>` in a detached tmux session. Follow the run with `factory status .scratch/<feature>` or the viewer. After fixing a failure, use `factory retry .scratch/<feature> <id>...`. Run Berry projects on Berry. The Mac runs Mac-only repositories only: the factory refuses a Syncthing copy of a Berry project.

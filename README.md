@@ -8,6 +8,15 @@ On Berry, link `factory` from the permanent main checkout:
 ln -sfn /srv/appdata/berry/projects/services/software-factory/bin/factory ~/.local/bin/factory
 ```
 
+On the Mac, install the tools, then link `factory` from the Mac checkout:
+
+```sh
+brew install bash flock tmux jq
+ln -sfn ~/Documents/Projects/Berry/software-factory/bin/factory ~/.local/bin/factory
+```
+
+Put Homebrew first on `PATH`, so that `bash` is bash 5.1 or later. On the Mac, use the factory for Mac-only repositories. A Berry project that Syncthing shares to the Mac must run on Berry. The factory refuses a project in a Syncthing folder outside Berry's project root, because a landing there would commit to a synced `main`.
+
 The project's main checkout needs a `.factory.env` file naming its verify skill folder:
 
 ```sh
@@ -16,7 +25,7 @@ VERIFY_SKILL=.claude/skills/verify-project
 
 The verify skill folder contains `SKILL.md` and an executable `verify.sh` with `check` and `test` commands. If the project has no verify skill, use `create-verification-skill` first.
 
-From the project's clean main checkout on Berry, start the agreed ticket set in a detached tmux session:
+From the project's clean main checkout, start the agreed ticket set in a detached tmux session:
 
 ```sh
 tmux new-session -d -s factory-feature 'factory run .scratch/<feature>'

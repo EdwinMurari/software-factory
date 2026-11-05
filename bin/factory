@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
+# `wait -n -p` and `declare -gA` need bash 5.1. macOS ships bash 3.2, so stop before anything else runs.
+if [ "${BASH_VERSINFO[0]}" -lt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${BASH_VERSINFO[1]}" -lt 1 ]; }; then
+  echo "factory: needs bash 5.1 or later, this is $BASH_VERSION. Install bash 5.1+ (on macOS: brew install bash) and put it first on PATH" >&2
+  exit 1
+fi
 # The software factory: take the ready tickets of a ticket set through build, verification and landing on local main.
-#   factory run .scratch/<feature>      (run on Berry, in the project's main checkout)
+#   factory run .scratch/<feature>      (run in the project's main checkout; a Syncthing copy of a Berry project runs on Berry)
 #   factory status .scratch/<feature>   exit 0: every ticket done; 1: a ticket failed or the set is halted; 3: work remains
 #   factory retry .scratch/<feature> <id>...
 # Upstream skills own every agent instruction. This script only picks the skill, the worktree and what counts as done.
@@ -8,7 +13,8 @@
 # Roles are cli:model[:effort]. Env overrides: IMPLEMENTER, REVIEWERS (space-separated list), MERGER.
 set -euo pipefail
 
-WORK_ROOT="${WORK_ROOT:-/srv/appdata/berry/work}"   # outside Syncthing, so worktrees never sync to the Mac
+# Outside Syncthing, so worktrees never sync between hosts.
+WORK_ROOT="${WORK_ROOT:-$([ -d /srv/appdata/berry ] && echo /srv/appdata/berry/work || echo "$HOME/.local/share/factory/work")}"
 IMPLEMENTER="${IMPLEMENTER:-claude:claude-sonnet-5-5}"
 REVIEWERS="${REVIEWERS:-codex:gpt-6.1-sol:high}"
 MERGER="${MERGER:-claude:claude-opus-5-5}"
@@ -19,12 +25,16 @@ MEMINFO="${MEMINFO:-/proc/meminfo}"
 MAX_ROUNDS=15
 # Non-interactive shells on Berry lack the agent CLIs and Node. Appended, so earlier entries win.
 export PATH="$PATH:/home/berry/.local/bin:/home/berry/.nvm/versions/node/v26.5.0/bin"
-# Berry has no git identity configured; agents and landings commit as the identity Berry's history already uses.
-export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-berry}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-berry@gl502.local}"
-export GIT_COMMITTER_NAME="${GIT_COMMITTER_NAME:-$GIT_AUTHOR_NAME}" GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-$GIT_AUTHOR_EMAIL}"
+# Berry has no git identity configured; there, agents and landings commit as the identity Berry's history already uses.
+# A host with a configured identity keeps it.
+if [ -z "$(git config user.email 2>/dev/null)" ]; then
+  export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-berry}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-berry@gl502.local}"
+  export GIT_COMMITTER_NAME="${GIT_COMMITTER_NAME:-$GIT_AUTHOR_NAME}" GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-$GIT_AUTHOR_EMAIL}"
+fi
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
-process_start() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '$1 != "Z" {print $20}'; }
+# process_start PID: the start time of a live, non-zombie process, or nothing. Only compared for equality.
+process_start() { ps -o stat=,lstart= -p "$1" 2>/dev/null | awk '$1 !~ /^Z/ { $1 = ""; print }'; }
 log() { echo "$(TZ=Australia/Brisbane date '+%H:%M AEST') [$FEATURE] $*"; }
 die() { echo "factory: $*" >&2; exit 1; }
 
@@ -341,8 +351,10 @@ land() {
       || { touch "$EVIDENCE/halt"; fail "$id" land "the check left uncommitted or untracked files in main" "$logp-check.log"; exit 1; }
     # From here main already holds the ticket. Any failure halts the set, so nothing lands on a half-finished main.
     heartbeat_alive "$id" || { touch "$EVIDENCE/halt"; exit 1; }
-    local f; f="$(file_of "$id")"
-    sed -i -E '0,/^(\**[Ss]tatus:\**[[:space:]]*).*/s//\1done/' "$f" \
+    local f out; f="$(file_of "$id")"
+    # Only the first Status line: a later one may be an example inside a code block.
+    out="$(awk '!n && /^\**[Ss]tatus:/ { match($0, /^\**[Ss]tatus:\**[[:space:]]*/); print substr($0, 1, RLENGTH) "done"; n = 1; next } { print }' "$f")" \
+      && printf '%s\n' "$out" | atomic "$f" \
       && git -C "$MAIN" commit -q -m "Mark ticket $id done" -- "$(rel_file "$id")" 6>&- 7>&- 8>&- >"$logp-done.log" 2>&1 \
       || { touch "$EVIDENCE/halt"; fail "$id" land "cannot commit done status" "$logp-done.log"; exit 1; }
   ) 6>"$(git -C "$MAIN" rev-parse --path-format=absolute --git-common-dir)/factory-landing.lock" || return 1
@@ -373,7 +385,7 @@ ticket_job() {
 
 # ---- preflight ----
 preflight() {
-  [ "$(uname -s)" = Linux ] && [ -d "${FACTORY_HOST_DIR:-/srv/appdata/berry/projects}" ] || die "run this on Berry"
+  ! synced_copy || die "$MAIN is a Syncthing copy of a Berry project. Landing here would commit to a synced main: run it on Berry"
   git -C "$SETDIR" rev-parse --show-toplevel >/dev/null 2>&1 || die "$SETDIR is not in a Git repository"
   [ "$(git -C "$MAIN" rev-parse --absolute-git-dir)" = "$(git -C "$MAIN" rev-parse --path-format=absolute --git-common-dir)" ] \
     || die "$MAIN is a worktree: run from the project's main checkout"
@@ -410,7 +422,20 @@ preflight() {
   [ ! -f "$EVIDENCE/halt" ] || die "$FEATURE is halted after a landing failed"
 }
 
+# synced_copy: MAIN is inside a Syncthing folder (marked by .stfolder) but not inside Berry's project root.
+synced_copy() {
+  local host="${FACTORY_HOST_DIR:-/srv/appdata/berry/projects}" d="$MAIN"
+  host="$(cd "$host" 2>/dev/null && pwd -P)" || host="${FACTORY_HOST_DIR:-/srv/appdata/berry/projects}"
+  case "$MAIN/" in "$host"/*) return 1 ;; esac
+  while :; do
+    [ ! -d "$d/.stfolder" ] || return 0
+    [ "$d" != / ] || return 1
+    d="${d%/*}"; d="${d:-/}"
+  done
+}
+
 load_set() {
+  local t; for t in git jq flock; do command -v "$t" >/dev/null || die "$t not found. Install it (on macOS: brew install $t)"; done
   SETDIR="$(cd "$1" 2>/dev/null && pwd -P)" || die "no ticket set folder $1"
   MAIN="$(git -C "$SETDIR" rev-parse --show-toplevel 2>/dev/null)" || die "$SETDIR is not in a Git repository"
   SET="${SETDIR#"$MAIN"/}"; FEATURE="${SET##*/}"; ISSUES="$SETDIR/issues"; SPEC="$SETDIR/spec.md"
@@ -418,7 +443,15 @@ load_set() {
 }
 
 # ---- scheduling ----
-free_kib() { awk '/^MemAvailable:/ { print $2 }' "$MEMINFO" 2>/dev/null; }
+# free_kib: available memory in KiB. Linux reads MEMINFO; macOS counts free, inactive, speculative and purgeable pages.
+free_kib() {
+  if [ -r "$MEMINFO" ]; then awk '/^MemAvailable:/ { print $2 }' "$MEMINFO"
+  elif command -v vm_stat >/dev/null; then
+    vm_stat | awk '/page size of/ { for (i = 1; i < NF; i++) if ($i == "of") size = $(i + 1) }
+      /^Pages (free|inactive|speculative|purgeable):/ { sub(/\.$/, "", $NF); pages += $NF }
+      END { if (size) printf "%d\n", pages * size / 1024 }'
+  fi
+}
 mem_ok() { local f; f="$(free_kib)"; [ -n "$f" ] && [ "$f" -ge "$MEM_MIN_KIB" ]; }
 # next_ready: the first ticket that is ready, never started, and not running now. A failed ticket keeps its snapshot entry, so it never restarts.
 next_ready() {

@@ -203,14 +203,16 @@ Words in angle brackets are filled by the factory. `<earlier>` and `<rulings>` a
 | --- | --- |
 | Build | `Use the tdd skill to build the ticket <ticket>. The spec is <spec>. The agreed seams are in the spec's testing decisions. Ask no question.` |
 | Ticket review | `Use the code-review skill on git diff <integration>...HEAD. The spec source is the ticket <ticket>.` |
-| Fix, in each loop | `Fix every finding in <findings>. The ticket is <ticket> and the spec is <spec>. Earlier rounds: <earlier>. A finding that came back was not fixed at its cause: fix the cause.` |
+| Ticket fix | `Fix every finding in <findings>. The ticket is <ticket> and the spec is <spec>. Earlier rounds: <earlier>. A finding that came back was not fixed at its cause: fix the cause.` |
+| Set fix | `Fix every finding in the ## Fix section of <ruling>. The findings are in <reports of this round>. The tickets are in <issues folder> and the spec is <spec>. Earlier rounds: <earlier>. A finding that came back was not fixed at its cause: fix the cause.` |
+| Proof fix | `Fix every finding in the Findings section of <report>. The tickets are in <issues folder> and the spec is <spec>. Earlier rounds: <earlier>. A finding that came back was not fixed at its cause: fix the cause.` |
 | Merge conflict | The text of today. |
 | Lens | `Use the <skill> skill to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. The spec is <spec> and the tickets are in <tickets>. Earlier rulings: <rulings>.` |
 | Test lens, added line | `Review the tests in the diff. No tautological test.` |
 | Performance lens, added line | `Do not measure or optimise. Check the diff against the patterns that the skill lists.` |
 | Proof | `Prove the ticket set on a real instance with the verify skill at <verify skill file>, run from this worktree. Run <test> one time, in full. If anything fails, fix it, then prove it again. The spec is <spec> and the tickets are in <tickets>. Do not deploy, release or push.` |
 
-- For the fix prompt, `<findings>` is the review files in a ticket loop, the ruling in a lens round, and the interrogate report in the final proof. In a lens round and in the final proof, the fix prompt names the tickets folder in place of one ticket.
+- For the ticket fix, `<findings>` is the review files. The set fix names the ruling and the lens reports with findings from the current round. Earlier rounds list the prior reports with findings and their rulings. The set fix and the proof fix say “The tickets are in” and give the issues folder.
 - `<test>` is the project's full test command. The proof gets the line for an agent that writes, and not the line for a build or fix.
 
 **Ruling**
@@ -231,13 +233,15 @@ VERDICT: CLEAN means that the fix list is empty.
 ```text
 Read <interrogate skill file> and follow it. It uses <arena skill file>.
 Scope: git diff main...HEAD. Intent: the spec <spec> and the tickets in <tickets>. Ask no question.
-Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them: <seat command>
-Put each seat's worktree under <proof dir>. Write the output to <report>.
+Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them. The command for one seat is: <seat command> -C <seat worktree> -o <seat report> - < <seat prompt>
+Put each seat's worktree, prompt and report under <seat folder>. Write the output to <report>.
 VERDICT: CLEAN means that you keep no finding.
+Change no file in this worktree. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS.
 ```
 
 - `<seat command>` is the worker role's command line, as the factory builds it for other worker agents.
-- `<proof dir>` is a folder in the evidence. The factory removes the seat worktrees after the fix.
+- For a Claude worker, tell the parent to run each command from its seat worktree and use `<seat command> < <seat prompt> > <seat log>`. The parent fills the seat placeholders for each invocation.
+- `<seat folder>` is in the work folder outside the project checkout. The factory removes the seat worktrees and their attempt folder after the fix.
 
 **Why each added line exists**
 
@@ -252,6 +256,8 @@ Each line that is not a pointer covers a gap that the retro or a trial showed.
 | "Do not measure or optimise." | The performance skill is a workflow that starts with a measurement. |
 | "Start both seats in one foreground command." | A background start kept the parent open for 20 minutes after its report. |
 | "Ignore every pstack models rule file." | Without this line, the skill's default seats are Opus and Grok. |
+| "End your final message with exactly one line" in interrogate | The parent otherwise ends with the skill's own output. |
+| "The findings are in <reports of this round>." | The ruling does not hold the file, line and evidence. |
 
 ## Testing Decisions
 

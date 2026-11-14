@@ -547,7 +547,7 @@ set_lenses() {
       return 1
     fi
     stage_start set fix "$round" || return 1
-    write_step set fix "Fix every finding in the ## Fix section of $ruling. The ticket is $SET/issues and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "$logs_dir/fix" || return 1
+    write_step set fix "Fix every finding in the ## Fix section of $ruling. The findings are in ${findings%, }. The tickets are in $SET/issues and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "$logs_dir/fix" || return 1
     stage_end set fix passed "$round" || return 1
     rulings="${rulings:+$rulings, }$ruling"
     earlier="${earlier:+$earlier, }${findings%, }, $ruling"
@@ -559,16 +559,17 @@ clean_proof_seats() {
   local entry path
   git -C "$MAIN" worktree list --porcelain -z | while IFS= read -r -d '' entry; do
     case "$entry" in
-      "worktree $EVIDENCE/logs/set-proof/"*/seats/*)
+      "worktree $WORK/seats/"*/*)
         path="${entry#worktree }"
         git -C "$MAIN" worktree remove --force "$path" || return 1 ;;
     esac
-  done
+  done || return 1
+  if [ -d "$WORK/seats" ]; then rm -rf -- "$WORK/seats"; fi
 }
 
 # Return 2 when a proof commit needs a new lens round.
 set_proof() {
-  local round=$1 dir report earlier="" file rc=0 seat_command argv=()
+  local round=$1 dir seats report earlier="" file rc=0 seat_command seat_instructions argv=()
   marker_passed set proof && return 0
   stage_start set proof || return 1
   clean_proof_seats || { fail set proof "cannot remove earlier interrogate seat worktrees"; return 1; }
@@ -582,17 +583,23 @@ set_proof() {
     fi
   fi
 
-  dir="$(report_dir set-proof interrogate)" && mkdir -p "$dir/seats" || return 1
+  dir="$(report_dir set-proof interrogate)" || return 1
+  seats="$WORK/seats/${dir##*/}"
+  mkdir -p "$seats" || return 1
   report="$dir/report.md"
   agent_command "$WORKER" argv || return 1
-  if [ "${WORKER%%:*}" = codex ]; then argv+=(-); fi
   printf -v seat_command '%q ' "${argv[@]}"
+  case "${WORKER%%:*}" in
+    codex) seat_instructions="The command for one seat is: ${seat_command}-C <seat worktree> -o <seat report> - < <seat prompt>" ;;
+    claude) seat_instructions="Run each command from its seat worktree. The command for one seat is: ${seat_command}< <seat prompt> > <seat log>" ;;
+  esac
   read_step set proof "$JUDGE" "$dir/judge" 0 <<PROMPT || rc=$?
 Read $INTERROGATE_SKILL and follow it. It uses $ARENA_SKILL.
 Scope: git diff main...HEAD. Intent: the spec $SET/spec.md and the tickets in $SET/issues. Ask no question.
-Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them: ${seat_command% }
-Put each seat's worktree under $dir/seats. Write the output to $report.
+Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them. $seat_instructions
+Put each seat's worktree, prompt and report under $seats. Write the output to $report.
 VERDICT: CLEAN means that you keep no finding.
+Change no file in this worktree. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS.
 PROMPT
   [ "$rc" -ne 1 ] || return 1
   [ -s "$report" ] && mv -- "$report" "$dir/interrogate.md" \
@@ -616,7 +623,7 @@ PROMPT
   done
   stage_start set fix "$round" || return 1
   rc=0
-  write_step set fix "Fix every finding in the Findings section of $report. The ticket is $SET/issues and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "$dir/fix" || rc=$?
+  write_step set fix "Fix every finding in the Findings section of $report. The tickets are in $SET/issues and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "$dir/fix" || rc=$?
   clean_proof_seats || { fail set fix "cannot remove interrogate seat worktrees" "$report" "$round"; return 1; }
   [ "$rc" -eq 0 ] && stage_end set fix passed "$round" && return 2
   return 1

@@ -38,12 +38,14 @@ while [ $# -gt 0 ]; do
 done
 if [ "${REQUIRE_SCOPE:-}" = 1 ]; then
   [ "${SCOPED_PID:-}" = "$BASHPID" ] || { echo "$cli started without its own scope" >&2; exit 1; }
-  if [ "${FAKE_SEAT:-}" = 1 ]; then
-    printf 'seat\n' >>"$FAKE_STATE/scoped-agents"
-    exit 0
-  fi
 fi
 p="$(cat)"
+if [ "${FAKE_SEAT:-}" = 1 ]; then
+  [ "$p" = "Review this seat" ] && [ "$(git -C "$dir" rev-parse --show-toplevel)" = "$dir" ] || exit 1
+  if [ "$cli" = codex ]; then printf 'seat report\n' >"$out"; else printf 'seat report\n'; fi
+  [ "${REQUIRE_SCOPE:-}" != 1 ] || printf 'seat\n' >>"$FAKE_STATE/scoped-agents"
+  exit 0
+fi
 cd "$dir" || exit 1
 case "$p" in
   "Rule on every finding"*) kind=ruling ;;
@@ -59,17 +61,27 @@ esac
 [ "$kind" = lens ] || printf '%s\n' "$p" >>"$FAKE_STATE/prompt-${PWD##*/}-$kind"
 result="$(run_fake() {
   if [ "$kind" = interrogate ]; then
-    proof_dir="$(sed -n "s/^Put each seat's worktree under \(.*\)\. Write the output to .*$/\1/p" <<<"$p")"
+    proof_dir="$(sed -n "s/^Put each seat's worktree, prompt and report under \(.*\)\. Write the output to .*$/\1/p" <<<"$p")"
     report="$(sed -n 's/^.*Write the output to \(.*\)\.$/\1/p' <<<"$p")"
     [ -n "$proof_dir" ] && [ -n "$report" ] || exit 1
-    if [ "${REQUIRE_SCOPE:-}" = 1 ]; then
-      seat="$(sed -n 's/^Reviewers: .*foreground command and wait for them: //p' <<<"$p")"
-      [ -n "$seat" ] || exit 1
-      FAKE_SEAT=1 bash -c "$seat" </dev/null && FAKE_SEAT=1 bash -c "$seat" </dev/null || exit 1
-    fi
+    case "$proof_dir" in "$WORK_ROOT"/*/seats/??????) ;; *) exit 1 ;; esac
+    seat="$(sed -n 's/^Reviewers: .*The command for one seat is: //p' <<<"$p")"
+    [ -n "$seat" ] || exit 1
+    for name in "seat one" "seat two"; do
+      worktree="$proof_dir/$name"
+      git worktree add --quiet --detach "$worktree" HEAD || exit 1
+      printf 'Review this seat\n' >"$worktree.prompt"
+      printf -v quoted_worktree '%q' "$worktree"
+      printf -v quoted_report '%q' "$worktree.report"
+      printf -v quoted_prompt '%q' "$worktree.prompt"
+      command_line="${seat//<seat worktree>/$quoted_worktree}"
+      command_line="${command_line//<seat report>/$quoted_report}"
+      command_line="${command_line//<seat log>/$quoted_report}"
+      command_line="${command_line//<seat prompt>/$quoted_prompt}"
+      (cd "$worktree" && FAKE_SEAT=1 bash -c "$command_line") || exit 1
+      grep -qx 'seat report' "$worktree.report" || exit 1
+    done
     if [ "${INTERROGATE:-}" = fail ] || { [ "${INTERROGATE:-}" = findings ] && [ ! -e "$FAKE_STATE/proof-fixed" ]; }; then
-      git worktree add --quiet --detach "$proof_dir/seat one" HEAD &&
-        git worktree add --quiet --detach "$proof_dir/seat two" HEAD || exit 1
       printf '%s\n' "$proof_dir" >>"$FAKE_STATE/proof-seats"
       [ "$INTERROGATE" != fail ] || exit 1
       printf '## Findings\n\nVerified defect: missing output.\n\n## Dropped\n\nThe second seat could not reproduce the issue.\n' >"$report" || exit 1
@@ -628,8 +640,9 @@ check "the fixer receives the ruling and earlier rounds, and every lens reviews 
   [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
     [ "$(grep -c "^Fix every finding" "$T/prompt-set-fix")" -eq 2 ] &&
     [ "$(grep -c "^Rule on every finding" "$T/prompt-set-ruling")" -eq 2 ] &&
-    first="$(sed -n "1s/^Fix every finding in the ## Fix section of \(.*\/ruling\.md\)\. The ticket is .* Earlier rounds: none\..*/\1/p" "$T/prompt-set-fix")" &&
+    first="$(sed -n "1s/^Fix every finding in the ## Fix section of \(.*\/ruling\.md\)\. The findings are in .*\. The tickets are in .* Earlier rounds: none\..*/\1/p" "$T/prompt-set-fix")" &&
     [ -f "$first" ] &&
+    grep -qF "The findings are in ${first%/*}/r1-code-review.md, ${first%/*}/r1-principle-test-behavior-not-implementation.md. The tickets are in $S/issues and the spec is $S/spec.md. Earlier rounds: none." "$T/prompt-set-fix" &&
     grep -qE "^Fix every finding in the ## Fix section of .*/ruling.md.*Earlier rounds: .*/r1-code-review.md, .*/r1-principle-test-behavior-not-implementation.md, .*" "$T/prompt-set-fix" &&
     grep -qF "Earlier rulings: $first." "$T/prompt-set-ruling" &&
     [ "$(sort -u "$T/head-feat-scope" | wc -l)" -eq 3 ] &&
@@ -775,23 +788,24 @@ check "the proof worker tests before the judge receives the two-worker foregroun
   grep -qFx "Prove the ticket set on a real instance with the verify skill at .claude/skills/v/SKILL.md, run from this worktree. Run .claude/skills/v/verify.sh test one time, in full. If anything fails, fix it, then prove it again. The spec is $S/spec.md and the tickets are in $S/issues. Do not deploy, release or push." "$T/prompt-set-proof" &&
   grep -qFx "Read $HOME/.claude/skills/interrogate/SKILL.md and follow it. It uses $HOME/.claude/skills/arena/SKILL.md." "$T/prompt-set-interrogate" &&
   grep -qFx "Scope: git diff main...HEAD. Intent: the spec $S/spec.md and the tickets in $S/issues. Ask no question." "$T/prompt-set-interrogate" &&
-  grep -qE "^Reviewers: two seats\. Ignore every pstack models rule file\. Start both seats in one foreground command and wait for them: codex exec --dangerously-bypass-approvals-and-sandbox -m gpt-6.1-sol -c " "$T/prompt-set-interrogate" &&
+  [ "$(sed -n 3p "$T/prompt-set-interrogate")" = "Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them. The command for one seat is: codex exec --dangerously-bypass-approvals-and-sandbox -m gpt-6.1-sol -c model_reasoning_effort=\\\"medium\\\" -C <seat worktree> -o <seat report> - < <seat prompt>" ] &&
   grep -qFx "VERDICT: CLEAN means that you keep no finding." "$T/prompt-set-interrogate" &&
   grep -q "^claude .*--model claude-opus-5-5 --effort medium" "$T/cli.log" &&
-  [ "$(wc -l <"$T/prompt-set-interrogate")" -eq 5 ]
+  [ "$(wc -l <"$T/prompt-set-interrogate")" -eq 6 ] &&
+  [ "$(tail -n 1 "$T/prompt-set-interrogate")" = "Change no file in this worktree. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS." ]
 '
 
 setup; INTERROGATE=findings run
 check "a kept finding reaches the fixer directly and its report lands with the clean report" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
   [ ! -e "$T/prompt-set-ruling" ] &&
-  grep -qE "^Fix every finding in the Findings section of .*/interrogate.md\." "$T/prompt-set-fix" &&
+  grep -qFx "Fix every finding in the Findings section of $E/logs/set-proof/000001/interrogate.md. The tickets are in $S/issues and the spec is $S/spec.md. Earlier rounds: none. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-set-fix" &&
   [ "$(cat "$T/proj/proof-output.txt")" = fixed ] &&
   grep -qFx "Verified defect: missing output." "$T/proj/$S/interrogate/000001.md" &&
   grep -qFx "The second seat could not reproduce the issue." "$T/proj/$S/interrogate/000001.md" &&
   [ -f "$T/proj/$S/interrogate/000002.md" ] &&
   [ "$(git -C "$T/proj" worktree list | wc -l)" -eq 1 ] &&
-  [ ! -e "$(cat "$T/proof-seats")/seat one" ] && [ ! -e "$(cat "$T/proof-seats")/seat two" ]
+  [ "$(cat "$T/proof-seats")" = "$T/work/proj/feat/seats/000001" ] && [ ! -e "$T/work/proj/feat/seats" ]
 '
 check "a proof fix sends the changed commit through every lens and full test before it lands" '
   [ "$(wc -l <"$T/full-test.log")" -eq 2 ] &&
@@ -831,7 +845,7 @@ check "retry removes stranded seats and reuses verification of the same commit" 
   [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
   [ "$(wc -l <"$T/full-test.log")" -eq 1 ] &&
   [ "$(git -C "$T/proj" worktree list | wc -l)" -eq 1 ] &&
-  [ ! -e "$(cat "$T/proof-seats")/seat one" ] && [ ! -e "$(cat "$T/proof-seats")/seat two" ]
+  [ "$(cat "$T/proof-seats")" = "$T/work/proj/feat/seats/000001" ] && [ ! -e "$T/work/proj/feat/seats" ]
 '
 setup; INTERROGATE=missing run
 check "a clean verdict with no report leaves main unchanged" '

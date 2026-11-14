@@ -49,7 +49,8 @@ die() { echo "factory: $*" >&2; exit 1; }
 ids() { local f; for f in "$ISSUES"/*.md; do [ -e "$f" ] || continue; f=${f##*/}; echo "${f%%-*}"; done; }
 file_of() { local f; for f in "$ISSUES/$1"-*.md; do echo "$f"; return; done; }
 rel_file() { local f; f="$(file_of "$1")"; echo "${f#"$MAIN"/}"; }
-status_of() { grep -m1 -E '^\**[Ss]tatus:' "$(file_of "$1")" | sed 's/.*[Ss]tatus:\**[[:space:]]*//; s/[[:space:]]*$//'; }
+read_status() { grep -m1 -E '^\**[Ss]tatus:' "$@" | sed 's/.*[Ss]tatus:\**[[:space:]]*//; s/[[:space:]]*$//'; }
+status_of() { read_status "$(file_of "$1")"; }
 deps_of() { grep -m1 -E '^\**[Bb]locked by' "$(file_of "$1")" | sed 's/.*[Bb]locked by:\**//' | grep -oE '[0-9]+[a-z]?' || true; }
 is_done() { case "$(status_of "$1")" in resolved|done) return 0 ;; *) return 1 ;; esac; }
 # A ticket is ready when each blocking ticket is done, or is merged into the integration branch in this run.
@@ -219,10 +220,16 @@ build() {
 }
 
 # The landing record lists the tickets that the landing marks done. It owns recovery until cleanup has completed.
-# landing_done: every ticket in the landing record is done, so only cleanup remains.
+# landing_done: every ticket in the landing record is committed as done on main.
 landing_done() {
   local id n=0
-  for id in $(cat "$LANDING"); do n=$((n + 1)); is_done "$id" || return 1; done
+  for id in $(cat "$LANDING"); do
+    n=$((n + 1))
+    case "$(git -C "$MAIN" show "main:$(rel_file "$id")" | read_status)" in
+      resolved|done) ;;
+      *) return 1 ;;
+    esac
+  done
   [ "$n" -gt 0 ]
 }
 landing_cleanup() {
@@ -321,11 +328,18 @@ read_step() {
 }
 
 review_loop() {
-  local id=$1 round rc logp ticket earlier=""
+  local id=$1 round rc logp ticket earlier="" previous last=0
   marker_passed "$id" review && return 0
   ticket="$(rel_file "$id")"
+  # Keep earlier rounds available when retry starts a new attempt.
+  while IFS= read -r previous; do
+    [[ "${previous##*/}" =~ ^"$id"-review-r([0-9]+)-1\.log$ ]] || continue
+    last=${BASH_REMATCH[1]}
+    rc=0; verdict "${previous%.log}.md" || rc=$?
+    if [ "$rc" -eq 2 ]; then earlier="${earlier:+$earlier, }${previous%.log}.md"; fi
+  done < <(printf '%s\n' "$EVIDENCE/logs/$id-review-r"*-1.log | sort -t '-' -k 3V)
   for ((round = 1; round <= MAX_ROUNDS; round++)); do
-    logp="$EVIDENCE/logs/$id-review-r$round-1"
+    logp="$EVIDENCE/logs/$id-review-r$((last + round))-1"
     stage_start "$id" review "$round" || return 1
     rc=0
     read_step "$id" review "$WORKER" "$logp" "$round" <<PROMPT || rc=$?
@@ -533,7 +547,7 @@ set_lenses() {
       return 1
     fi
     stage_start set fix "$round" || return 1
-    write_step set fix "Fix every finding in $ruling. The ticket is $SET/issues and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "$logs_dir/fix" || return 1
+    write_step set fix "Fix every finding in the ## Fix section of $ruling. The ticket is $SET/issues and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "$logs_dir/fix" || return 1
     stage_end set fix passed "$round" || return 1
     rulings="${rulings:+$rulings, }$ruling"
     earlier="${earlier:+$earlier, }${findings%, }, $ruling"
@@ -602,7 +616,7 @@ PROMPT
   done
   stage_start set fix "$round" || return 1
   rc=0
-  write_step set fix "Fix every finding in $report. The ticket is $SET/issues and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "$dir/fix" || rc=$?
+  write_step set fix "Fix every finding in the Findings section of $report. The ticket is $SET/issues and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "$dir/fix" || rc=$?
   clean_proof_seats || { fail set fix "cannot remove interrogate seat worktrees" "$report" "$round"; return 1; }
   [ "$rc" -eq 0 ] && stage_end set fix passed "$round" && return 2
   return 1
@@ -615,6 +629,8 @@ set_land() {
   stage_start set land || return 1
   (
     flock -xn 6 || { fail set land "main checkout is busy"; exit 1; }
+    [ "$(git -C "$MAIN" symbolic-ref --quiet --short HEAD)" = main ] \
+      || { fail set land "main is no longer checked out"; exit 1; }
     [ "$(git -C "$MAIN" rev-parse main)" = "$MERGED_MAIN" ] || exit 2
     [ ! -f "$EVIDENCE/halt" ] || { fail set land "ticket set is halted"; exit 1; }
     printf '%s\n' "$@" | atomic "$LANDING" || { fail set land "cannot record landing"; exit 1; }
@@ -656,7 +672,14 @@ set_land() {
         || { touch "$EVIDENCE/halt"; fail set land "cannot mark $id done" "$logp-done.log"; exit 1; }
     done
     git -C "$MAIN" commit -q -m "Mark tickets $* done" -- "${files[@]}" 6>&- 7>&- 8>&- >"$logp-done.log" 2>&1 \
-      || { touch "$EVIDENCE/halt"; fail set land "cannot commit done status" "$logp-done.log"; exit 1; }
+      || {
+        touch "$EVIDENCE/halt"
+        if ! landing_done; then
+          git -C "$MAIN" restore --source=main --staged --worktree -- "${files[@]}" >>"$logp-done.log" 2>&1 6>&- 7>&- 8>&- || true
+        fi
+        fail set land "cannot commit done status" "$logp-done.log"
+        exit 1
+      }
   ) 6>"$(git -C "$MAIN" rev-parse --path-format=absolute --git-common-dir)/factory-landing.lock" || rc=$?
   if [ "$rc" -eq 2 ]; then stage_end set land "main moved"; return 2; fi
   [ "$rc" -eq 0 ] || return 1

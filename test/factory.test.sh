@@ -184,6 +184,7 @@ result="$(run_fake() {
       "$verify" test || exit 1
     fi
     if [ "${FAKE:-}" = race ] && [ ! -e "$FAKE_STATE/raced" ]; then touch "$FAKE_STATE/raced"; (cd "$FAKE_MAIN" && echo race >race.txt && git add race.txt && git commit -qm Race); fi
+    if [ "${FAKE:-}" = switchmain ]; then git -C "$FAKE_MAIN" switch -qc side || exit 1; fi
     [ "${REQUIRE_MAIN:-}" != 1 ] || [ -f main-change ] || exit 1 ;;
   *"Resolve the merge conflicts"*)
     git checkout --theirs shared.txt && git add shared.txt && git commit -qm Merge ;;
@@ -552,6 +553,17 @@ check "fixer must commit its changes" "[ $rc -ne 0 ] && jq -r '.\"01\".reason' $
 setup; RV="$(for r in $(seq 1 15); do printf "review/%s/%s=FINDINGS " "$M" "$r"; done)" run
 check "findings after 15 rounds fail the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + (.round|tostring)' $E/stage.json)\" = failed15 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q '15 rounds' && [ \$(git -C $T/proj log --all --format=%s | grep -c '^Fix$') = 14 ]"
 
+setup; RV="review/$M/1=FINDINGS review/$M/2=CRASH" run
+first_report="$E/logs/01-review-r1-1.md"
+(cd "$T/proj" && "${F[@]}" retry "$S" 01); retry_rc=$?
+RV="review/$M/3=FINDINGS" run
+check "retry keeps earlier ticket findings and shares them with the fixer" '
+  [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] &&
+  grep -qF "FINDING-$M-review-r1" "$first_report" &&
+  grep -qF "Earlier rounds: $first_report." "$T/prompt-01-fix" &&
+  [ -f "$E/logs/01-review-r3-1.md" ]
+'
+
 echo "== lens rounds"
 setup
 (cd "$T/proj" && LENS_BARRIER=1 exec "${F[@]}" run "$S") >"$T/run.log" 2>&1 & runner=$!
@@ -616,9 +628,9 @@ check "the fixer receives the ruling and earlier rounds, and every lens reviews 
   [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
     [ "$(grep -c "^Fix every finding" "$T/prompt-set-fix")" -eq 2 ] &&
     [ "$(grep -c "^Rule on every finding" "$T/prompt-set-ruling")" -eq 2 ] &&
-    first="$(sed -n "1s/^Fix every finding in \(.*\/ruling\.md\)\. The ticket is .* Earlier rounds: none\..*/\1/p" "$T/prompt-set-fix")" &&
+    first="$(sed -n "1s/^Fix every finding in the ## Fix section of \(.*\/ruling\.md\)\. The ticket is .* Earlier rounds: none\..*/\1/p" "$T/prompt-set-fix")" &&
     [ -f "$first" ] &&
-    grep -qE "^Fix every finding in .*/ruling.md.*Earlier rounds: .*/r1-code-review.md, .*/r1-principle-test-behavior-not-implementation.md, .*" "$T/prompt-set-fix" &&
+    grep -qE "^Fix every finding in the ## Fix section of .*/ruling.md.*Earlier rounds: .*/r1-code-review.md, .*/r1-principle-test-behavior-not-implementation.md, .*" "$T/prompt-set-fix" &&
     grep -qF "Earlier rulings: $first." "$T/prompt-set-ruling" &&
     [ "$(sort -u "$T/head-feat-scope" | wc -l)" -eq 3 ] &&
     (for skill in scope defects quality performance tests; do
@@ -712,6 +724,28 @@ echo "== landing failure is reported"; setup
 printf '#!/bin/sh\ngit diff --cached --name-only | grep -q "^.scratch/feat/issues/01-" && exit 1\nexit 0\n' >.git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; run
 check "rejected status commit fails the run and halts" "[ $rc -ne 0 ] && [ -f $E/halt ] && [ \"\$(jq -r '.set.state' $E/stage.json)\" = failed ]"
 
+check "a rejected landing commit leaves ticket statuses consistent with main" '
+  [ "$(st 01)$(st 02)" = ready-for-agentready-for-agent ] &&
+  [ -z "$(git -C "$T/proj" status --porcelain)" ] &&
+  [ -d "$T/work/proj/feat/set" ]
+'
+rm "$T/proj/.git/hooks/pre-commit"
+(cd "$T/proj" && "${F[@]}" retry "$S" set); retry_rc=$?
+run
+check "retry finishes the rejected status commit without rebuilding or repeating verification" '
+  [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] &&
+  [ "$(st 01)$(st 02)" = donedone ] &&
+  [ "$(wc -l <"$T/full-test.log")" -eq 1 ] &&
+  [ "$(git -C "$T/proj" log --format=%s | grep -c "^Build$")" -eq 2 ]
+'
+
+setup; FAKE=switchmain run
+check "landing refuses a checkout that leaves main during proof" '
+  [ "$rc" -ne 0 ] && [ "$(st 01)" = ready-for-agent ] &&
+  [ "$(git -C "$T/proj" rev-parse main)" = "$(git -C "$T/proj" rev-parse side)" ] &&
+  [ "$(jq -r .set.reason "$E/stage.json")" = "main is no longer checked out" ]
+'
+
 echo "== worktree creation fails"; setup; git worktree add -q -b ticket/feat-01 "$T/occupied"; run; git worktree remove --force "$T/occupied"
 check "failure keeps git's output in a log named by the snapshot" "[ $rc -ne 0 ] && [ -s \"\$(jq -r '.\"01\".log' $E/stage.json)\" ]"
 
@@ -751,7 +785,7 @@ setup; INTERROGATE=findings run
 check "a kept finding reaches the fixer directly and its report lands with the clean report" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
   [ ! -e "$T/prompt-set-ruling" ] &&
-  grep -qE "^Fix every finding in .*/interrogate.md\." "$T/prompt-set-fix" &&
+  grep -qE "^Fix every finding in the Findings section of .*/interrogate.md\." "$T/prompt-set-fix" &&
   [ "$(cat "$T/proj/proof-output.txt")" = fixed ] &&
   grep -qFx "Verified defect: missing output." "$T/proj/$S/interrogate/000001.md" &&
   grep -qFx "The second seat could not reproduce the issue." "$T/proj/$S/interrogate/000001.md" &&

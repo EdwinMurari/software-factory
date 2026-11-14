@@ -30,7 +30,7 @@ One `code-review` loop per ticket. The worker reviews the ticket branch against 
 A read-only review of the full ticket set diff from `main` using one skill.
 
 **Lens round**:
-All five lenses review the same integration commit in parallel. If they find defects, one fixer commits the changes and all five lenses run again. The set can proceed to the final proof after a clean round.
+All five lenses review the same integration commit in parallel. If they report findings, the judge writes a ruling. If the ruling calls for fixes, one worker commits them and all five lenses run again. The set proceeds to final proof when a round has no findings to fix.
 
 **Worker**:
 The model role that builds, reviews, fixes, verifies the set and runs interrogate seats.

@@ -4,7 +4,7 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] A lens round with findings starts one judge agent, and its prompt is the ruling text in the "Prompts" section of the spec
 - [ ] The fixer prompt names the ruling and the paths of the earlier rounds

@@ -4,7 +4,7 @@
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] With a limit in the project's settings file and `systemd-run` on the host, each agent of each role starts in a scope with that limit and no swap
 - [ ] With no limit in the settings file, agents start as they do today

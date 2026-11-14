@@ -128,6 +128,7 @@ agent_command() {
       ${effort:+-c "model_reasoning_effort=\"$effort\""}) ;;
     *) return 1 ;;
   esac
+  command_args=("${AGENT_SCOPE[@]}" "${command_args[@]}")
 }
 
 # agent ROLE DIR LOG <<<PROMPT: save the final message in LOG.md and full output in LOG.log.
@@ -689,6 +690,36 @@ heartbeat_alive() {
 
 
 # ---- preflight ----
+configure_agent_scope() {
+  local setting size digits max LC_ALL=C
+  AGENT_SCOPE=()
+  setting="$(sed -n -E 's/^[[:space:]]*AGENT_MEMORY_MAX[[:space:]]*=[[:space:]]*(.*[^[:space:]])?[[:space:]]*$/=\1/p' "$MAIN/.factory.env" | tail -1)"
+  [ -n "$setting" ] || return 0
+  size=${setting#=}
+  case "$size" in
+    \"*\"|\'*\') size=${size:1:${#size}-2} ;;
+  esac
+  local message="$MAIN/.factory.env: AGENT_MEMORY_MAX must be a positive size in bytes or with a K, M, G or T suffix (for example, 8G)"
+  [[ "$size" =~ ^0*([1-9][0-9]*)([KMGT]?)$ ]] || die "$message"
+  digits=${BASH_REMATCH[1]}
+  # Largest finite uint64 byte count, divided by the suffix's unit.
+  case "${BASH_REMATCH[2]}" in
+    K) max=18014398509481983 ;;
+    M) max=17592186044415 ;;
+    G) max=17179869183 ;;
+    T) max=16777215 ;;
+    '') max=18446744073709551614 ;;
+  esac
+  if [[ ${#digits} -gt ${#max} || ( ${#digits} -eq ${#max} && "$digits" > "$max" ) ]]; then
+    die "$message"
+  fi
+  if command -v systemd-run >/dev/null; then
+    AGENT_SCOPE=(systemd-run --user --scope --quiet "--property=MemoryMax=$size" --property=MemorySwapMax=0 --)
+  else
+    log "systemd-run is unavailable and agents will run without a memory cap"
+  fi
+}
+
 installed_skill_file() {
   local cli=$1 skill=$2 dir
   local dirs=()
@@ -717,6 +748,7 @@ preflight() {
       || die "$f is not committed on main, so the worktree would lack it. Commit it (check .gitignore does not exclude .scratch/), then run again"
   done
   [ -f "$MAIN/.factory.env" ] || die "$MAIN has no .factory.env naming its verify skill (VERIFY_SKILL=<folder>). Run create-verification-skill first"
+  configure_agent_scope
   VERIFY_SKILL="$(sed -n -E 's/^[[:space:]]*VERIFY_SKILL=["'\'']?([^"'\'']*)["'\'']?[[:space:]]*$/\1/p' "$MAIN/.factory.env" | tail -1)"
   [ -n "$VERIFY_SKILL" ] || die "$MAIN/.factory.env sets no VERIFY_SKILL. Run create-verification-skill first"
   local phys="$VERIFY_SKILL"; case "$phys" in /*) ;; *) phys="$MAIN/$phys" ;; esac

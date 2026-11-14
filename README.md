@@ -25,6 +25,15 @@ VERIFY_SKILL=.claude/skills/verify-project
 
 The verify skill folder contains `SKILL.md` and an executable `verify.sh` with `check` and `test` commands. If the project has no verify skill, use `create-verification-skill` first.
 
+To cap memory for each agent and the commands it starts, add `AGENT_MEMORY_MAX` to `.factory.env`. For example, a Rust project can give each agent and its Cargo processes up to 8 GiB:
+
+```sh
+VERIFY_SKILL=.claude/skills/verify-project
+AGENT_MEMORY_MAX=8G
+```
+
+Use a positive whole number of bytes or add a `K`, `M`, `G`, or `T` suffix for units based on 1024. With a systemd user manager and cgroup v2, the factory starts each agent in its own scope with swap disabled. If `systemd-run` is missing, the factory logs one message and continues with no cap. Omit the setting to leave agents uncapped.
+
 From the project's clean main checkout, start the agreed ticket set in a detached tmux session:
 
 ```sh

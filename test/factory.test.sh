@@ -36,6 +36,13 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ "${REQUIRE_SCOPE:-}" = 1 ]; then
+  [ "${SCOPED_PID:-}" = "$BASHPID" ] || { echo "$cli started without its own scope" >&2; exit 1; }
+  if [ "${FAKE_SEAT:-}" = 1 ]; then
+    printf 'seat\n' >>"$FAKE_STATE/scoped-agents"
+    exit 0
+  fi
+fi
 p="$(cat)"
 cd "$dir" || exit 1
 case "$p" in
@@ -48,12 +55,18 @@ case "$p" in
   *"Resolve the merge conflicts"*) kind=merge ;;
   *) kind=build ;;
 esac
+[ "${REQUIRE_SCOPE:-}" != 1 ] || printf '%s\n' "$kind" >>"$FAKE_STATE/scoped-agents"
 [ "$kind" = lens ] || printf '%s\n' "$p" >>"$FAKE_STATE/prompt-${PWD##*/}-$kind"
 result="$(run_fake() {
   if [ "$kind" = interrogate ]; then
     proof_dir="$(sed -n "s/^Put each seat's worktree under \(.*\)\. Write the output to .*$/\1/p" <<<"$p")"
     report="$(sed -n 's/^.*Write the output to \(.*\)\.$/\1/p' <<<"$p")"
     [ -n "$proof_dir" ] && [ -n "$report" ] || exit 1
+    if [ "${REQUIRE_SCOPE:-}" = 1 ]; then
+      seat="$(sed -n 's/^Reviewers: .*foreground command and wait for them: //p' <<<"$p")"
+      [ -n "$seat" ] || exit 1
+      FAKE_SEAT=1 bash -c "$seat" </dev/null && FAKE_SEAT=1 bash -c "$seat" </dev/null || exit 1
+    fi
     if [ "${INTERROGATE:-}" = fail ] || { [ "${INTERROGATE:-}" = findings ] && [ ! -e "$FAKE_STATE/proof-fixed" ]; }; then
       git worktree add --quiet --detach "$proof_dir/seat one" HEAD &&
         git worktree add --quiet --detach "$proof_dir/seat two" HEAD || exit 1
@@ -242,6 +255,65 @@ done
 F=(bash "$SRC"); S=.scratch/feat; E="$T/proj/.scratch/feat/factory"
 ok=1; check() { if eval "$2"; then echo "  ok: $1"; else echo "  FAIL: $1"; ok=0; fi; }
 run() { (cd "$T/proj" && "${F[@]}" run "${1:-$S}") >"$T/run.log" 2>&1; rc=$?; }
+
+echo "== agent memory cap"
+cat >"$T/bin/systemd-run" <<'X'
+#!/usr/bin/env bash
+user= scope= limit= swap=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --user) user=1 ;;
+    --scope) scope=1 ;;
+    --quiet) ;;
+    --property=MemoryMax=*) limit=${1##*=} ;;
+    --property=MemorySwapMax=*) swap=${1##*=} ;;
+    --) shift; break ;;
+    *) exit 1 ;;
+  esac
+  shift
+done
+[ "$user:$scope:$limit:$swap" = '1:1:8G:0' ] || exit 1
+export SCOPED_PID=$BASHPID
+exec "$@"
+X
+chmod +x "$T/bin/systemd-run"
+setup
+echo 'AGENT_MEMORY_MAX="8G"' >>.factory.env
+echo base >shared.txt; git add -A; git commit -qm config
+REQUIRE_SCOPE=1 FAKE=conflict RV='feat-tests/gpt-6.1-sol/1=FINDINGS' run
+check "the capped run lands after scoped worker, judge and seat launches" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
+  [ "$(sort -u "$T/scoped-agents")" = "$(printf "%s\n" build fix interrogate lens merge proof review ruling seat)" ] &&
+  [ "$(grep -cx seat "$T/scoped-agents")" -eq 2 ]
+'
+setup; run
+check "omitting the cap starts agents directly even if systemd-run exists" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] && ! grep -q "without a memory cap" "$T/run.log"
+'
+rm "$T/bin/systemd-run"
+
+mkdir "$T/path-without-systemd"
+for utility in awk bash cat cp date dirname flock git grep jq ls mkdir ps rm sed seq tail touch; do
+  ln -s "$(command -v "$utility")" "$T/path-without-systemd/$utility"
+done
+setup
+echo "AGENT_MEMORY_MAX='8589934592'" >>.factory.env
+git add .factory.env && git commit -qm config
+PATH="$T/bin:$T/path-without-systemd" run
+check "a host without systemd-run logs one fallback and still lands the set" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] && [ "$(grep -c "systemd-run .*without a memory cap" "$T/run.log")" -eq 1 ]
+'
+
+for size in '' 0 0G broken 18446744073709551615 16777216T '"8G' '$(touch unexpected)'; do
+  setup
+  printf 'AGENT_MEMORY_MAX=%s\n' "$size" >>.factory.env
+  git add .factory.env && git commit -qm config
+  run
+  check "invalid memory size '$size' fails preflight before agent work" '
+    [ "$rc" -ne 0 ] && grep -Fq "AGENT_MEMORY_MAX must be a positive size" "$T/run.log" &&
+    [ ! -e "$T/cli.log" ] && [ ! -e "$T/proj/unexpected" ] && [ ! -e "$E" ]
+  '
+done
 
 echo "== happy path"
 unset FAKE; setup; rm -f "$T/main-checked" "$T/heartbeat-pid"; HB_CAPTURE=1 run

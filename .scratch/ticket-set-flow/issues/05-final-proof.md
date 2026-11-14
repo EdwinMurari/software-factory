@@ -4,7 +4,7 @@
 
 **Blocked by:** 04
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] The proof and interrogate prompts are the texts in the "Prompts" section of the spec, with no added instruction
 - [ ] The proof starts a worker agent that runs the project's full test command and proves the set with the verify skill

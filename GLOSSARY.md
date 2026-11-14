@@ -20,11 +20,17 @@ One invocation of the factory over one ticket set. A later run resumes the same 
 _Avoid_: Job, instance, pipeline
 
 **Stage**:
-Where a ticket or the ticket set is in its path. A ticket's stages are build, review, quality, tests and merge. The set's stages are merge (of `main` into the integration branch), verify and land.
+Where a ticket or the ticket set is in its path. A ticket's stages are build, review and merge. The set's stages are merge (of `main` into the integration branch), verify and land.
 _Avoid_: Step, phase
 
 **Review loop**:
-A fresh review of a ticket's branch, then a fresh fix of its findings, repeated until a review is clean or the round limit is reached.
+One `code-review` loop per ticket. The worker reviews the ticket branch against the integration branch and uses the ticket file as the spec. A fresh worker fixes the findings. The loop ends when the review is clean or reaches the round limit.
+
+**Worker**:
+The model role that builds, reviews and fixes tickets and verifies the set.
+
+**Judge**:
+The model role that resolves merge conflicts.
 _Avoid_: Repair loop
 
 **Integration branch**:

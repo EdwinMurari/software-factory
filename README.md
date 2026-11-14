@@ -38,4 +38,8 @@ Use the viewer to follow the run, or use `factory status` in the terminal. After
 factory retry .scratch/<feature> <id>|set...
 ```
 
-The factory merges each finished ticket into one integration branch, verifies the set one time, and lands it on local `main` in one fast-forward. It does not push, release, or deploy.
+The worker builds each ticket with `tdd`, then runs a `code-review` loop against its ticket file. The factory stops after 15 rounds if findings remain. After a clean review, the factory merges the ticket into the integration branch. The judge resolves merge conflicts.
+
+Use `WORKER` and `JUDGE` to override the role defaults when you start the factory. Both use `cli:model[:effort]`. The worker defaults to `codex:gpt-6.1-sol:medium`. The judge defaults to `claude:claude-opus-5-5:medium`. A Claude worker reads its skills from `~/.claude/skills/<skill>/SKILL.md`.
+
+After all tickets merge, the factory verifies the set and lands it on local `main` in one fast-forward. It does not push, release, or deploy.

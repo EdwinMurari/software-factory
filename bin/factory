@@ -10,15 +10,14 @@ fi
 #   factory status .scratch/<feature>   exit 0: every ticket done; 1: a ticket or a set stage failed, or the set is halted; 3: work remains
 #   factory retry .scratch/<feature> <id>|set...
 # Upstream skills own every agent instruction. This script only picks the skill, the worktree and what counts as done.
-# Each ticket passes a code-review loop, a thermo-nuclear-code-quality-review loop, then a test review loop, before it merges.
-# Roles are cli:model[:effort]. Env overrides: IMPLEMENTER, REVIEWERS (space-separated list), MERGER.
+# Each ticket passes one code-review loop before it merges.
+# The worker builds, reviews and fixes. The judge resolves merge conflicts. Both use cli:model[:effort].
 set -euo pipefail
 
 # Outside Syncthing, so worktrees never sync between hosts.
 WORK_ROOT="${WORK_ROOT:-$([ -d /srv/appdata/berry ] && echo /srv/appdata/berry/work || echo "$HOME/.local/share/factory/work")}"
-IMPLEMENTER="${IMPLEMENTER:-claude:claude-sonnet-5-5}"
-REVIEWERS="${REVIEWERS:-codex:gpt-6.1-sol:high}"
-MERGER="${MERGER:-claude:claude-opus-5-5}"
+WORKER="${WORKER:-codex:gpt-6.1-sol:medium}"
+JUDGE="${JUDGE:-claude:claude-opus-5-5:medium}"
 HEARTBEAT_SECS="${HEARTBEAT_SECS:-10}"
 MEM_MIN_KIB="${MEM_MIN_KIB:-2097152}"      # a new ticket waits while free memory is under 2 GiB, unless nothing runs
 MEM_POLL_SECS="${MEM_POLL_SECS:-5}"
@@ -127,7 +126,7 @@ agent() {
   esac
 }
 
-# settled ID STAGE IMPLEMENTER_LOG ROUND [WORKTREE]: after a writing step the worktree is committed and passes the fast check.
+# settled ID STAGE AGENT_LOG ROUND [WORKTREE]: after a writing step the worktree is committed and passes the fast check.
 # The worktree is that of ID unless named: a ticket's merge settles in the integration worktree.
 settled() {
   local wt="${5:-$WORK/$1}" logp="$3-check.log"
@@ -136,28 +135,36 @@ settled() {
   [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$1" "$2" "the check left uncommitted or untracked files in $wt" "$logp" "$4"; return 1; }
 }
 
-# write_step ID STAGE TASK [ROUND]: a fresh poteto-mode implementer does TASK in the worktree of ID (a ticket or set) and commits.
+# skill_ref ROLE NAME: Claude needs the path to the installed skill file.
+skill_ref() {
+  if [ "${1%%:*}" = claude ]; then
+    echo "the skill at $HOME/.claude/skills/$2/SKILL.md"
+  else
+    echo "the $2 skill"
+  fi
+}
+
+WRITING_TESTS="Run only the tests that you add or change. The full test suite runs in a later stage."
+READ_ONLY="Change no file. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS."
+
+# write_step ID STAGE TASK [ROUND]: run a worker and check its worktree.
 write_step() {
-  local id=$1 round=${4:-0} logp="$EVIDENCE/logs/$1-$2" before
+  local id=$1 stage=$2 round=${4:-0} logp="$EVIDENCE/logs/$1-$2" before test_scope=""
   [ "$round" -eq 0 ] || logp+="-r$round-fix"
+  if [ "$stage" = build ] || [ "$round" -gt 0 ]; then test_scope=$'\n'"$WRITING_TESTS"; fi
   before="$(git -C "$WORK/$id" rev-parse HEAD)"
-  agent "$IMPLEMENTER" "$WORK/$id" "$logp" <<PROMPT || { fail "$id" "$2" "implementer exited non-zero" "$logp.log" "$round"; return 1; }
-Use poteto mode. $3
-$(scope_of "$id") and the spec is $SET/spec.md. Work in this worktree, on branch $(branch_of "$id").
-Run tests on this host with $VERIFY test, and make $VERIFY check pass.
-Test only the behaviour the ticket's acceptance criteria name, one test per behaviour, through the highest seam.
-Write no tautological tests: none that restate the code or check a mock, a constant or markup structure.
-Commit your work on $(branch_of "$id"). Do not merge, push, touch main or other worktrees, or edit a ticket's Status line.
+  agent "$WORKER" "$WORK/$id" "$logp" <<PROMPT || { fail "$id" "$stage" "worker exited non-zero" "$logp.log" "$round"; return 1; }
+$3
+Work only in this worktree, on branch $(branch_of "$id"). Commit your work and make $VERIFY check pass. Do not push, touch main or other worktrees, or edit a ticket's Status line.$test_scope
 PROMPT
-  settled "$id" "$2" "$logp" "$round" || return 1
+  settled "$id" "$stage" "$logp" "$round" || return 1
   if [ "$round" -ne 0 ] && [ "$(git -C "$WORK/$id" rev-parse HEAD)" = "$before" ]; then
-    fail "$id" "$2" "fixer made no commit" "$logp.log" "$round"; return 1
+    fail "$id" "$stage" "fixer made no commit" "$logp.log" "$round"; return 1
   fi
 }
 
 # Both names include the set name, so two ticket sets never share a branch.
 branch_of() { if [ "$1" = set ]; then echo "$INTEGRATION"; else echo "ticket/$FEATURE-$1"; fi; }
-scope_of() { if [ "$1" = set ]; then echo "The tickets are in $SET/issues"; else echo "The ticket is $(rel_file "$1")"; fi; }
 commits_ahead() { git -C "$MAIN" rev-list --count "$INTEGRATION..$(branch_of "$1")"; }
 
 build() {
@@ -183,7 +190,7 @@ build() {
     mark_passed "$id" build && stage_end "$id" build; return
   fi
   stage_start "$id" build || return 1
-  write_step "$id" build "Implement the ticket in full." || return 1
+  write_step "$id" build "Use $(skill_ref "$WORKER" tdd) to build the ticket $(rel_file "$id"). The spec is $SET/spec.md. The agreed seams are in the spec's testing decisions. Ask no question." || return 1
   [ "$(commits_ahead "$id")" -gt 0 ] || { fail "$id" build "no commits on $br" "$EVIDENCE/logs/$id-build.log"; return 1; }
   mark_passed "$id" build && stage_end "$id" build || return 1
 }
@@ -254,56 +261,56 @@ cmd_retry() {
   fi
 }
 
-# review_round ID STAGE TASK ROUND: fresh read-only reviewers in parallel. Returns 0 clean, 2 findings, 1 failed.
-# REVIEWS holds the log paths (without extension) of this round's reviewers.
-review_round() {
-  local id=$1 stage=$2 task=$3 round=$4 wt="$WORK/$1" head ref n=0 role logp i failed_log='' findings=0 pids=() v
-  REVIEWS=()
-  stage_start "$id" "$stage" "$round" || return 1
-  head="$(git -C "$wt" rev-parse HEAD)"
-  ref="$(git -C "$wt" symbolic-ref -q HEAD || true)"
-  for role in $REVIEWERS; do
-    n=$((n + 1)); logp="$EVIDENCE/logs/$id-$stage-r$round-$n"; REVIEWS+=("$logp")
-    agent "$role" "$wt" "$logp" <<PROMPT &
-$task Review branch $(branch_of "$id") against the fixed point $INTEGRATION (git diff $INTEGRATION...HEAD).
-The originating spec is ticket $(rel_file "$id"), within the wider spec $SET/spec.md.
-Report every finding with its file, line and the fix you expect. Only review: do not edit files, commit or run fixes.
-End your final message with exactly one line: VERDICT: CLEAN if there are no findings, or VERDICT: FINDINGS.
-PROMPT
-    pids+=($!)
-  done
-  for i in "${!pids[@]}"; do
-    wait "${pids[$i]}" || { [ -n "$failed_log" ] || failed_log="${REVIEWS[$i]}.log"; }
-  done
-  [ -z "$failed_log" ] || { fail "$id" "$stage" "a reviewer exited non-zero" "$failed_log" "$round"; return 1; }
-  if [ "$(git -C "$wt" rev-parse HEAD)" != "$head" ] || [ "$(git -C "$wt" symbolic-ref -q HEAD || true)" != "$ref" ] || [ -n "$(git -C "$wt" status --porcelain)" ]; then
-    fail "$id" "$stage" "a reviewer changed HEAD or the worktree" "${REVIEWS[0]}.log" "$round"; return 1
-  fi
-  for logp in "${REVIEWS[@]}"; do
-    v="$(grep '^VERDICT:' "$logp.md" 2>/dev/null || true)"
-    [ "$(tail -n 1 "$logp.md" 2>/dev/null)" = "$v" ] || v=''
-    case "$v" in
-      "VERDICT: CLEAN") ;;
-      "VERDICT: FINDINGS") findings=1 ;;
-      *) fail "$id" "$stage" "a reviewer did not end with exactly one VERDICT line" "$logp.md" "$round"; return 1 ;;
-    esac
-  done
-  if [ "$findings" -eq 0 ]; then stage_end "$id" "$stage" clean "$round" || return 1; return 0; fi
-  stage_end "$id" "$stage" findings "$round" || return 1
-  return 2
+# verdict LOG: return 0 for clean, 2 for findings, or 1 for a missing or invalid verdict.
+verdict() {
+  local v
+  v="$(grep '^VERDICT:' "$1" 2>/dev/null || true)"
+  [ "$(tail -n 1 "$1" 2>/dev/null)" = "$v" ] || return 1
+  case "$v" in
+    "VERDICT: CLEAN") return 0 ;;
+    "VERDICT: FINDINGS") return 2 ;;
+    *) return 1 ;;
+  esac
 }
 
-# review_loop ID STAGE TASK: review rounds, each followed by a fresh fixer, until every reviewer is clean.
+# read_step ID STAGE ROLE LOG ROUND <<<PROMPT: run a read-only agent and return its verdict.
+read_step() {
+  local id=$1 stage=$2 role=$3 logp=$4 round=$5 wt="$WORK/$1" head ref rc=0
+  head="$(git -C "$wt" rev-parse HEAD)"
+  ref="$(git -C "$wt" symbolic-ref -q HEAD || true)"
+  agent "$role" "$wt" "$logp" || { fail "$id" "$stage" "a reviewer exited non-zero" "$logp.log" "$round"; return 1; }
+  if [ "$(git -C "$wt" rev-parse HEAD)" != "$head" ] || [ "$(git -C "$wt" symbolic-ref -q HEAD || true)" != "$ref" ] || [ -n "$(git --no-optional-locks -C "$wt" status --porcelain)" ]; then
+    fail "$id" "$stage" "a reviewer changed HEAD or the worktree" "$logp.log" "$round"; return 1
+  fi
+  verdict "$logp.md" || rc=$?
+  if [ "$rc" -eq 1 ]; then
+    fail "$id" "$stage" "a reviewer did not end with exactly one VERDICT line" "$logp.md" "$round"
+  fi
+  return "$rc"
+}
+
 review_loop() {
-  local id=$1 stage=$2 task=$3 round rc
-  marker_passed "$id" "$stage" && return 0
-  for round in $(seq 1 "$MAX_ROUNDS"); do
-    rc=0; review_round "$id" "$stage" "$task" "$round" || rc=$?
-    case $rc in 0) mark_passed "$id" "$stage"; return $? ;; 2) ;; *) return 1 ;; esac
+  local id=$1 round rc logp ticket earlier=""
+  marker_passed "$id" review && return 0
+  ticket="$(rel_file "$id")"
+  for ((round = 1; round <= MAX_ROUNDS; round++)); do
+    logp="$EVIDENCE/logs/$id-review-r$round-1"
+    stage_start "$id" review "$round" || return 1
+    rc=0
+    read_step "$id" review "$WORKER" "$logp" "$round" <<PROMPT || rc=$?
+Use $(skill_ref "$WORKER" code-review) on git diff $INTEGRATION...HEAD. The spec source is the ticket $ticket.
+$READ_ONLY
+PROMPT
+    case "$rc" in
+      0) stage_end "$id" review clean "$round" && mark_passed "$id" review; return $? ;;
+      2) stage_end "$id" review findings "$round" || return 1 ;;
+      *) return 1 ;;
+    esac
     if [ "$round" -eq "$MAX_ROUNDS" ]; then
-      fail "$id" "$stage" "findings remain after $MAX_ROUNDS rounds" "${REVIEWS[0]}.md" "$round"; return 1
+      fail "$id" review "findings remain after $MAX_ROUNDS rounds" "$logp.md" "$round"; return 1
     fi
-    write_step "$id" "$stage" "Fix every finding in the reviews at ${REVIEWS[*]/%/.md}." "$round" || return 1
+    write_step "$id" review "Fix every finding in $logp.md. The ticket is $ticket and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" || return 1
+    earlier="${earlier:+$earlier, }$logp.md"
   done
 }
 
@@ -336,7 +343,7 @@ undo_merge() {
   git -C "$wt" reset -q --hard "$1" 6>&- 7>&- 8>&- && git -C "$wt" clean -fdq 6>&- 7>&- 8>&-
 }
 
-# merge_in ID STAGE SOURCE: merge SOURCE into the integration branch. The judge role (MERGER) resolves a conflict.
+# merge_in ID STAGE SOURCE: merge SOURCE into the integration branch. The judge role resolves a conflict.
 # The fast check must pass on the result, or the branch goes back to where it was. ID is the ticket or set that fails.
 merge_in() {
   local id=$1 stage=$2 src=$3 wt="$WORK/set" logp="$EVIDENCE/logs/$1-$2" before
@@ -346,7 +353,7 @@ merge_in() {
       if [ -z "$(git -C "$wt" diff --name-only --diff-filter=U)" ]; then
         undo_merge "$before"; fail "$id" "$stage" "cannot merge $src" "$logp-git.log"; return 1
       fi
-      agent "$MERGER" "$wt" "$logp" <<PROMPT || { undo_merge "$before"; fail "$id" "$stage" "merger exited non-zero" "$logp.log"; return 1; }
+      agent "$JUDGE" "$wt" "$logp" <<PROMPT || { undo_merge "$before"; fail "$id" "$stage" "judge exited non-zero" "$logp.log"; return 1; }
 Resolve the merge conflicts of $src into $INTEGRATION, preserving both sides' behaviour. The spec is $SET/spec.md and the tickets are in $SET/issues.
 Work in this worktree on branch $INTEGRATION. Commit the merge and make $VERIFY check pass.
 Do not push, touch main or other worktrees, or edit a ticket's Status line.
@@ -370,9 +377,7 @@ merge_ticket() {
 
 ticket_job() {
   local id=$1
-  build "$id" && review_loop "$id" review "Use the code-review skill." \
-    && review_loop "$id" quality "Use the thermo-nuclear-code-quality-review skill." \
-    && review_loop "$id" tests "Review only the tests in this diff, against the ticket's acceptance criteria. Report a test that restates the code, checks a mock, a constant or markup structure instead of behaviour, duplicates another test, depends on timing the ticket does not require, or covers an edge case the ticket does not ask for. Report a missing test only for an acceptance criterion with no test. Prefer removing a test to adding one." \
+  build "$id" && review_loop "$id" \
     && heartbeat_alive "$id" && merge_ticket "$id"
 }
 
@@ -390,9 +395,7 @@ set_merge_main() {
 set_verify() {
   marker_passed set verify && return 0
   stage_start set verify || return 1
-  write_step set verify "Prove the ticket set on a real instance with the verify skill at $VERIFY_SKILL/SKILL.md, run from this
-worktree. If anything fails, fix it, then verify again until the ticket set's behaviour is proved.
-Do not deploy, release or push." || return 1
+  write_step set verify "Prove the ticket set on a real instance with the verify skill at $VERIFY_SKILL/SKILL.md, run from this worktree. Run $VERIFY test one time, in full. If anything fails, fix it, then prove it again. The spec is $SET/spec.md and the tickets are in $SET/issues. Do not deploy, release or push." || return 1
   mark_passed set verify && stage_end set verify || return 1
 }
 
@@ -495,8 +498,7 @@ preflight() {
   esac
   VERIFY="$VERIFY_SKILL/verify.sh"   # relative, so it resolves inside each worktree
   local role
-  [ -n "${REVIEWERS//[[:space:]]/}" ] || die "at least one reviewer is required"
-  for role in $IMPLEMENTER $REVIEWERS $MERGER; do command -v "${role%%:*}" >/dev/null || die "${role%%:*} CLI not found"; done
+  for role in "$WORKER" "$JUDGE"; do command -v "${role%%:*}" >/dev/null || die "${role%%:*} CLI not found"; done
   [ ! -f "$EVIDENCE/halt" ] || die "$FEATURE is halted after a landing failed"
 }
 
@@ -558,7 +560,7 @@ start_job() {
   else ticket_state "$1" running build 0 || return 1; ( ticket_job "$1" ) &
   fi
   JOBS[$!]=$1
-  if [ "$1" = set ]; then log "start: the ticket set's merge, verification and landing"; else log "start: $1; implementer $IMPLEMENTER"; fi
+  if [ "$1" = set ]; then log "start: the ticket set's merge, verification and landing"; else log "start: $1; worker $WORKER"; fi
 }
 stop_job_processes() {
   local pid=$1
@@ -725,5 +727,13 @@ case "${1:-}" in
   run) shift; cmd_run "$@" ;;
   status) shift; cmd_status "$@" ;;
   retry) shift; cmd_retry "$@" ;;
-  *) echo "usage: factory run|status|retry <ticket-set>" >&2; exit 2 ;;
+  *) cat >&2 <<USAGE
+usage: factory run|status <ticket-set>
+       factory retry <ticket-set> <id>|set...
+
+Each ticket passes one code-review loop before it merges.
+Override the two roles with WORKER (builds, reviews and fixes) or JUDGE (resolves merge conflicts).
+Use cli:model[:effort] for each role.
+USAGE
+     exit 2 ;;
 esac

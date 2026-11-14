@@ -23,22 +23,73 @@ sed_in() { local f=$1 tmp; shift; tmp="$(mktemp)"; sed "$@" "$f" >"$tmp" && cat 
 # insert_at FILE LINE TEXT: put TEXT before line LINE, taken literally.
 insert_at() { local tmp; tmp="$(mktemp)"; TEXT=$3 awk -v n="$2" 'NR == n { print ENVIRON["TEXT"] } { print }' "$1" >"$tmp" && cat "$tmp" >"$1"; rm -f "$tmp"; }
 export REAL_SLEEP; REAL_SLEEP="$(command -v sleep)"
-# Fakes act from the prompt on stdin and from the FAKE switch. Both log which CLI ran.
-cat >"$T/bin/claude" <<'X'
+# Both fake CLIs act on stdin and record their arguments.
+cat >"$T/bin/agent-fake" <<'X'
 #!/usr/bin/env bash
-p="$(cat)"; echo "claude $*" >>"$FAKE_STATE/cli.log"
-if [ -n "${NESTED:-}" ] && [[ "$p" = *"Implement the ticket"* ]]; then
-  bash -c 'trap "" TERM; echo "$BASHPID" >"$FAKE_STATE/nested-pid"; while [ ! -e "$FAKE_STATE/nested-release" ]; do sleep 0.1; done; touch "$FAKE_STATE/nested-escaped"' &
-  wait
-fi
-if [ -n "${BARRIER:-}" ] && [[ "$p" = *"Implement the ticket"* ]]; then
-  touch "$FAKE_STATE/started-$(basename "$PWD")"
-  for _ in $(seq 300); do [ -e "$FAKE_STATE/release" ] && break; sleep 0.1; done
-fi
-[ -z "${SLOW:-}" ] || for _ in $(seq 300); do [ -e "$FAKE_STATE/hbfailed" ] && break; sleep 0.1; done
-case "${FAKE:-}" in nocommit) echo noop; exit 0 ;; dirty) echo x >stray; exit 0 ;; crash) exit 3 ;; esac
+cli=${0##*/}; dir=$PWD; out=
+echo "$cli $*" >>"$FAKE_STATE/cli.log"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -C) dir=$2; shift ;;
+    -o) out=$2; shift ;;
+    -m|--model) model=$2; shift ;;
+  esac
+  shift
+done
+p="$(cat)"
+cd "$dir" || exit 1
 case "$p" in
-  *"Implement the ticket"*)
+  *"VERDICT:"*) kind=review ;;
+  *"Fix every finding"*) kind=fix ;;
+  *"Prove the ticket"*) kind=proof ;;
+  *"Resolve the merge conflicts"*) kind=merge ;;
+  *) kind=build ;;
+esac
+printf '%s\n' "$p" >>"$FAKE_STATE/prompt-${PWD##*/}-$kind"
+result="$(run_fake() {
+  if [ "$kind" = review ]; then
+    case "$p" in
+      *"code-review"*) skill=review ;;
+      *"quality-review"*) skill=quality ;;
+      *) skill=tests ;;
+    esac
+    # Review: RV is a list of KEY=ACTION, KEY = skill/model/round. Default CLEAN. Actions: CLEAN FINDINGS NOVERDICT EDIT COMMIT.
+    n=$(( $(cat "$FAKE_STATE/cnt-$skill-$model" 2>/dev/null || echo 0) + 1 )); echo $n >"$FAKE_STATE/cnt-$skill-$model"
+    # REVIEW_BARRIER=1 holds the first review; REVIEW_BARRIER=<ticket> holds only that ticket's review.
+    if [ -n "${REVIEW_BARRIER:-}" ] && { [ "$REVIEW_BARRIER" = 1 ] || [ "$REVIEW_BARRIER" = "${dir##*/}" ]; }; then
+      touch "$FAKE_STATE/review-started"
+      while [ ! -e "$FAKE_STATE/review-release" ]; do sleep 0.1; done
+    fi
+    act=CLEAN; for r in ${RV:-}; do [ "${r%%=*}" = "$skill/$model/$n" ] && act=${r#*=}; done
+    cp "$FAKE_EVID/stage.json" "$FAKE_STATE/snap-$skill-$n-$model" 2>/dev/null
+    case "$act" in
+      EDIT) echo x >stray ;;
+      COMMIT) echo y >c.txt && git add -A && git commit -qm Sneaky ;;
+      SWITCH) git switch -qc alternate ;;
+      DETACH) git switch -q --detach ;;
+      CRASH) echo 'reviewer diagnostic' >&2; exit 1 ;;
+    esac
+    case "$act" in
+      NOVERDICT) echo "looks fine" ;;
+      EXTRA) printf 'VERDICT: CLEAN\nmore text\n' ;;
+      DUPLICATE) printf 'VERDICT: CLEAN\nVERDICT: CLEAN\n' ;;
+      FINDINGS|EDIT|COMMIT) printf 'FINDING-%s-%s-r%s\nVERDICT: FINDINGS\n' "$model" "$skill" "$n" ;;
+      *) printf 'no findings\nVERDICT: CLEAN\n' ;;
+    esac
+    return
+  fi
+  if [ -n "${NESTED:-}" ] && [ "$kind" = build ]; then
+    bash -c 'trap "" TERM; echo "$BASHPID" >"$FAKE_STATE/nested-pid"; while [ ! -e "$FAKE_STATE/nested-release" ]; do sleep 0.1; done; touch "$FAKE_STATE/nested-escaped"' &
+    wait
+  fi
+  if [ -n "${BARRIER:-}" ] && [ "$kind" = build ]; then
+    touch "$FAKE_STATE/started-${PWD##*/}"
+    for _ in $(seq 300); do [ -e "$FAKE_STATE/release" ] && break; sleep 0.1; done
+  fi
+  [ -z "${SLOW:-}" ] || for _ in $(seq 300); do [ -e "$FAKE_STATE/hbfailed" ] && break; sleep 0.1; done
+  case "${FAKE:-}" in nocommit) echo noop; return 0 ;; dirty) echo x >stray; return 0 ;; crash) return 3 ;; esac
+  case "$p" in
+  *"Implement the ticket"*|*"to build the ticket"*)
     [ "${CRASH_TICKET:-}" != "${PWD##*/}" ] || exit 3
     ls built-*.txt >"$FAKE_STATE/seen-${PWD##*/}" 2>/dev/null
     [ "${FAKE:-}" != pairconflict ] || { echo "${PWD##*/}" >shared.txt; }
@@ -49,7 +100,7 @@ case "$p" in
     fi
     [ "${REPAIR_BASE:-}" != 1 ] || rm -f base-bad
     echo built >"built-${PWD##*/}${SET_NAME:+-$SET_NAME}.txt"; [ "${FAKE:-}" = badcheck ] && touch bad; [ "${FAKE:-}" = breakverify ] && printf '#!/usr/bin/env bash\nexit 1\n' >"${BREAKPATH:-verify.sh}"; git add -A; git commit -qm Build ;;
-  *"Fix every finding"*) printf '%s\n' "$p" | grep -oE '/[^ ]*-r[0-9]+-[0-9]+\.md' | xargs cat >>"$FAKE_STATE/fixer.in"; [ "${NO_FIX_COMMIT:-}" = 1 ] || { echo fix >>"built-${PWD##*/}${SET_NAME:+-$SET_NAME}.txt"; git add -A; git commit -qm Fix; } ;;
+  *"Fix every finding"*) [ "${NO_FIX_COMMIT:-}" = 1 ] || { echo fix >>"built-${PWD##*/}${SET_NAME:+-$SET_NAME}.txt"; git add -A; git commit -qm Fix; } ;;
   *"Prove the ticket"*)
     echo "$PWD" >>"$FAKE_STATE/prove.log"
     grep -h 'Status' .scratch/*/issues/*.md >"$FAKE_STATE/status-at-prove"
@@ -65,44 +116,15 @@ case "$p" in
     git checkout --theirs shared.txt && git add shared.txt && git commit -qm Merge ;;
   *) echo "unexpected prompt" >&2; exit 1 ;;
 esac
-echo '{"type":"result","result":"ok"}'
-X
-cat >"$T/bin/codex" <<'X'
-#!/usr/bin/env bash
-echo "codex $*" >>"$FAKE_STATE/cli.log"
-while [ $# -gt 0 ]; do case "$1" in -C) dir=$2; shift ;; -o) out=$2; shift ;; -m) model=$2; shift ;; esac; shift; done
-p="$(cat)"
-case "$p" in *"Implement the ticket"*) cd "$dir" && echo built >"built-$(basename "$PWD").txt" && git add -A && git commit -qm Build ;; esac
-case "$p" in
-  *"Use the code-review skill"*) skill=review ;;
-  *"Use the thermo-nuclear-code-quality-review skill"*) skill=quality ;;
-  *"Review only the tests"*) skill=tests ;;
-  *) echo ok >"$out"; exit 0 ;;
-esac
-# Review: RV is a list of KEY=ACTION, KEY = skill/model/round. Default CLEAN. Actions: CLEAN FINDINGS NOVERDICT EDIT COMMIT.
-n=$(( $(cat "$FAKE_STATE/cnt-$skill-$model" 2>/dev/null || echo 0) + 1 )); echo $n >"$FAKE_STATE/cnt-$skill-$model"
-# REVIEW_BARRIER=1 holds every quality review; REVIEW_BARRIER=<ticket> holds only that ticket's.
-if [ -n "${REVIEW_BARRIER:-}" ] && [ "$skill" = quality ] && { [ "$REVIEW_BARRIER" = 1 ] || [ "$REVIEW_BARRIER" = "${dir##*/}" ]; }; then
-  touch "$FAKE_STATE/quality-started"
-  while [ ! -e "$FAKE_STATE/quality-release" ]; do sleep 0.1; done
-fi
-act=CLEAN; for r in ${RV:-}; do [ "${r%%=*}" = "$skill/$model/$n" ] && act=${r#*=}; done
-cp "$FAKE_EVID/stage.json" "$FAKE_STATE/snap-$skill-$n-$model" 2>/dev/null
-case "$act" in
-  EDIT) echo x >"$dir/stray" ;;
-  COMMIT) (cd "$dir" && echo y >c.txt && git add -A && git commit -qm Sneaky) ;;
-  SWITCH) git -C "$dir" switch -qc alternate ;;
-  DETACH) git -C "$dir" switch -q --detach ;;
-  CRASH) echo 'reviewer diagnostic' >&2; exit 1 ;;
-esac
-case "$act" in
-  NOVERDICT) echo "looks fine" >"$out" ;;
-  EXTRA) printf 'VERDICT: CLEAN\nmore text\n' >"$out" ;;
-  DUPLICATE) printf 'VERDICT: CLEAN\nVERDICT: CLEAN\n' >"$out" ;;
-  FINDINGS|EDIT|COMMIT) printf 'FINDING-%s-%s-r%s\nVERDICT: FINDINGS\n' "$model" "$skill" "$n" >"$out" ;;
-  *) printf 'no findings\nVERDICT: CLEAN\n' >"$out" ;;
+  echo ok
+}; run_fake)" || exit $?
+case "$cli" in
+  claude) jq -nc --arg result "$result" '{type: "result", result: $result}' ;;
+  codex) printf '%s\n' "$result" >"$out" ;;
 esac
 X
+ln -s agent-fake "$T/bin/claude"
+ln -s agent-fake "$T/bin/codex"
 cat >"$T/bin/sleep" <<'X'
 #!/usr/bin/env bash
 if [ -n "${MEM_ACK_FILE:-}" ] && [ "$1" = 7 ]; then touch "$MEM_ACK_FILE"; fi
@@ -132,7 +154,7 @@ chmod +x "$T/bin/"*
 
 # setup [no-env|no-skill]: a main checkout with a ticket set and a fake verify skill.
 setup() {
-  rm -rf "$T/proj" "$T/work" "$T/cli.log" "$T"/cnt-* "$T"/snap-* "$T"/seen-* "$T/fixer.in" "$T/prove.log" "$T/status-at-prove" "$T/raced"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
+  rm -rf "$T/proj" "$T/work" "$T/cli.log" "$T"/prompt-* "$T"/cnt-* "$T"/snap-* "$T"/seen-* "$T/prove.log" "$T/status-at-prove" "$T/raced"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
   git init -q -b main; git config user.email t@t; git config user.name t
   mkdir -p .scratch/feat/issues .claude/skills/v
   echo spec >.scratch/feat/spec.md
@@ -140,7 +162,7 @@ setup() {
   printf '# 02: u\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/02-u.md
   printf '# 03: v\n\n**Blocked by:** None\n\n**Status:** needs-triage\n' >.scratch/feat/issues/03-v.md
   printf '# verify\n' >.claude/skills/v/SKILL.md
-  printf '#!/usr/bin/env bash\nlanded=; [ "$(git rev-parse --abbrev-ref HEAD)" = main ] && landed=1\ncase "$1" in check) [ -z "$landed" ] || touch "$FAKE_STATE/main-checked"; [ -z "${CHECKDIRT:-}" ] || touch late; [ -z "${MAINDIRT:-}" ] || [ -z "$landed" ] || touch late; [ -z "${TRIPHB:-}" ] || [ -z "$landed" ] || { touch "$FAKE_STATE/hbtrip"; for _ in $(seq 100); do [ -e "$FAKE_STATE/hbfailed" ] && break; sleep 0.1; done; }; [ ! -f bad ] ;; test) true ;; esac\n' >.claude/skills/v/verify.sh
+  printf '#!/usr/bin/env bash\nlanded=; [ "$(git rev-parse --abbrev-ref HEAD)" = main ] && landed=1\ncase "$1" in check) [ -z "$landed" ] || touch "$FAKE_STATE/main-checked"; [ -z "${CHECKDIRT:-}" ] || touch late; [ -z "${MAINDIRT:-}" ] || [ -z "$landed" ] || touch late; [ -z "${TRIPHB:-}" ] || [ -z "$landed" ] || { touch "$FAKE_STATE/hbtrip"; for _ in $(seq 100); do [ -e "$FAKE_STATE/hbfailed" ] && break; sleep 0.1; done; }; [ ! -f bad ] && { [ -z "${FAIL_MERGE_CHECK:-}" ] || [[ "$(git branch --show-current)" != integration/* ]]; } ;; test) true ;; esac\n' >.claude/skills/v/verify.sh
   chmod +x .claude/skills/v/verify.sh
   [ "${1:-}" = no-env ] || echo 'VERIFY_SKILL=.claude/skills/v' >.factory.env
   [ "${1:-}" = no-skill ] && rm -r .claude
@@ -149,7 +171,7 @@ setup() {
 st() { grep -m1 Status "$T/proj/.scratch/feat/issues/$1-"*.md | sed 's/.*:\** *//'; }
 export FAKE_EVID="$T/proj/.scratch/feat/factory"
 export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T/projects" FAKE_STATE="$T" FAKE_MAIN="$T/proj" HEARTBEAT_SECS=1
-unset IMPLEMENTER REVIEWERS MERGER MEMINFO MEM_MIN_KIB MEM_POLL_SECS MEM_ACK_FILE
+unset WORKER JUDGE IMPLEMENTER REVIEWERS MERGER MEMINFO MEM_MIN_KIB MEM_POLL_SECS MEM_ACK_FILE
 F=(bash "$SRC"); S=.scratch/feat; E="$T/proj/.scratch/feat/factory"
 ok=1; check() { if eval "$2"; then echo "  ok: $1"; else echo "  FAIL: $1"; ok=0; fi; }
 run() { (cd "$T/proj" && "${F[@]}" run "${1:-$S}") >"$T/run.log" 2>&1; rc=$?; }
@@ -171,9 +193,9 @@ heartbeat_before="$(cat "$E/heartbeat")"; heartbeat_pid="$(cat "$T/heartbeat-pid
 heartbeat_state="$(ps -o stat= -p "${heartbeat_pid:-0}" 2>/dev/null || true)"
 check "heartbeat writer has stopped after the run" "[ -n '$heartbeat_pid' ] && { [ -z '$heartbeat_state' ] || [[ '$heartbeat_state' = Z* ]]; } && [ \"\$(cat $E/heartbeat)\" = '$heartbeat_before' ]"
 check "snapshot holds no done or set entry" "[ \"\$(jq -r 'keys | length' $E/stage.json)\" = 0 ]"
-check "claude log has full output, md the final message" "grep -q '\"type\":\"result\"' $E/logs/01-build.log && [ \"\$(cat $E/logs/01-build.md)\" = ok ]"
+check "build evidence has the final message" "[ \"\$(cat $E/logs/01-build.md)\" = ok ]"
 check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"verify\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
-check "default role is claude sonnet" "grep -q 'claude.*claude-sonnet-5-5' $T/cli.log"
+check "worker defaults to Codex sol at medium effort" "grep -q 'codex.*-m gpt-6.1-sol.*model_reasoning_effort=\"medium\"' $T/cli.log"
 
 echo "== integration branch"
 setup; sed_in .scratch/feat/issues/02-u.md 's/Blocked by:\*\* 01/Blocked by:** None/'
@@ -186,7 +208,7 @@ check "the verification runs one time, on the integration branch, before any tic
 setup; sed_in .scratch/feat/issues/02-u.md 's/Blocked by:\*\* 01/Blocked by:** None/'
 echo base >shared.txt; git add -A; git commit -qm base
 FAKE=pairconflict run
-check "the judge resolves a conflict between two tickets" "[ $rc -eq 0 ] && [ \"\$(st 01)\$(st 02)\" = donedone ] && ls $E/logs/0[12]-merge.log >/dev/null 2>&1 && grep -q 'claude.*claude-opus-5-5' $T/cli.log"
+check "the judge resolves a conflict between two tickets" "[ $rc -eq 0 ] && [ \"\$(st 01)\$(st 02)\" = donedone ] && ls $E/logs/0[12]-merge.log >/dev/null 2>&1 && grep -q 'claude.*--model claude-opus-5-5 --effort medium' $T/cli.log"
 
 setup; sed_in .scratch/feat/issues/02-u.md 's/Blocked by:\*\* 01/Blocked by:** None/'
 sed_in .claude/skills/v/verify.sh 's/\[ ! -f bad \]/[ ! -f bad ] \&\& ! { [ -f half-a ] \&\& [ -f half-b ]; }/'
@@ -248,19 +270,19 @@ check "stopping the factory terminates nested implementers before recording stop
 [ -z "$nested_pid" ] || kill -KILL "$nested_pid" 2>/dev/null || true
 
 echo "== resume after interruption"
-setup; rm -f "$T/quality-started" "$T/quality-release"
+setup; rm -f "$T/review-started" "$T/review-release"
 (cd "$T/proj" && REVIEW_BARRIER=1 exec "${F[@]}" run "$S") >"$T/interrupted-review.log" 2>&1 & runner=$!
-for _ in $(seq 100); do [ -e "$T/quality-started" ] && break; sleep 0.1; done
+for _ in $(seq 100); do [ -e "$T/review-started" ] && break; sleep 0.1; done
 kill -TERM "$runner"; wait "$runner" || true
 run
-check "interrupted run resumes directly without rebuilding or repeating review" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/cnt-review-gpt-6.1-sol)\" = 2 ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
-setup; rm -f "$T/quality-started" "$T/quality-release"
+check "interrupted review resumes without rebuilding" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/cnt-review-gpt-6.1-sol)\" = 3 ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
+setup; rm -f "$T/review-started" "$T/review-release"
 (cd "$T/proj" && REVIEW_BARRIER=02 exec "${F[@]}" run "$S") >"$T/interrupted-review.log" 2>&1 & runner=$!
-for _ in $(seq 100); do [ -e "$T/quality-started" ] && break; sleep 0.1; done
+for _ in $(seq 100); do [ -e "$T/review-started" ] && break; sleep 0.1; done
 kill -TERM "$runner"; wait "$runner" || true
 tip_before="$(git -C "$T/proj" rev-parse integration/feat)"
 run
-check "a rerun uses the same integration branch and does not repeat the merged ticket" "[ $rc -eq 0 ] && [ \"\$(st 01)\$(st 02)\" = donedone ] && git -C $T/proj merge-base --is-ancestor $tip_before main && [ \"\$(cat $T/cnt-review-gpt-6.1-sol)\" = 2 ] && [ \$(jq -s '[.[] | select(.ticket == \"01\" and .stage == \"merge\" and .outcome == \"passed\")] | length' $E/timeline.jsonl) = 1 ]"
+check "a rerun uses the same integration branch and does not repeat the merged ticket" "[ $rc -eq 0 ] && [ \"\$(st 01)\$(st 02)\" = donedone ] && git -C $T/proj merge-base --is-ancestor $tip_before main && [ \"\$(cat $T/cnt-review-gpt-6.1-sol)\" = 3 ] && [ \$(jq -s '[.[] | select(.ticket == \"01\" and .stage == \"merge\" and .outcome == \"passed\")] | length' $E/timeline.jsonl) = 1 ]"
 
 echo "== Git killed after fast-forward"
 setup; rm -f "$T/main-checked"
@@ -358,22 +380,27 @@ echo "VERIFY_SKILL=$T/proj" >.factory.env; git add -A; git commit -qm rootskill
 FAKE=breakverify run; unset FAKE
 check "root skill: a branch that breaks verify.sh never reaches main" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \$(git -C $T/proj rev-list --count main) = 2 ]"
 
-echo "== review loops"
+echo "== ticket review loop"
 M=gpt-6.1-sol
-setup; RV="review/$M/1=FINDINGS quality/$M/1=FINDINGS tests/$M/1=FINDINGS" run
-check "all three loops pass after a fix, in order, then the ticket lands" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Fix$') = 3 ]"
-check "timeline: 01 review, quality and tests rounds 1-2 in order before merge; then the set's verify and land" "[ \"\$(jq -rs 'map(select(.ticket == \"01\" and .outcome != \"started\") | .stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'build:0:passed review:1:findings review:2:clean quality:1:findings quality:2:clean tests:1:findings tests:2:clean merge:0:passed' ] && [ \"\$(jq -rs 'map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'verify:passed land:passed' ]"
-check "snapshot showed the loop and round while reviewing" "[ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $T/snap-review-1-$M)\" = runningreview1 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-review-2-$M)\" = review2 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-quality-2-$M)\" = quality2 ]"
+setup; RV="review/$M/1=FINDINGS review/$M/2=FINDINGS" run
+check "one loop passes after two fixes and the ticket lands" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Fix$') = 2 ]"
+check "timeline shows only the code review before merge" "[ \"\$(jq -rs 'map(select(.ticket == \"01\" and .outcome != \"started\") | .stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'build:0:passed review:1:findings review:2:findings review:3:clean merge:0:passed' ] && [ \"\$(jq -rs 'map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'verify:passed land:passed' ]"
+check "snapshot showed the loop and round while reviewing" "[ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $T/snap-review-1-$M)\" = runningreview1 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-review-2-$M)\" = review2 ]"
+check "the fixer gets the current review and each earlier round" "grep -qF 'Fix every finding in $E/logs/01-review-r1-1.md.' $T/prompt-01-fix && grep -qF 'Fix every finding in $E/logs/01-review-r2-1.md. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: $E/logs/01-review-r1-1.md.' $T/prompt-01-fix"
+check "ticket review uses the integration diff and the ticket as its spec" "grep -qFx 'Use the code-review skill on git diff integration/feat...HEAD. The spec source is the ticket $S/issues/01-t.md.' $T/prompt-01-review"
+check "codex builds with the tdd skill and the agreed inputs" "grep -qFx 'Use the tdd skill to build the ticket $S/issues/01-t.md. The spec is $S/spec.md. The agreed seams are in the spec'\"'\"'s testing decisions. Ask no question.' $T/prompt-01-build"
+check "build and fix limit tests to their changes" "grep -qFx 'Run only the tests that you add or change. The full test suite runs in a later stage.' $T/prompt-01-build && [ \"\$(grep -Fxc 'Run only the tests that you add or change. The full test suite runs in a later stage.' $T/prompt-01-fix)\" = 2 ] && ! grep -Eq 'poteto mode|verify.sh test|tautological' $T/prompt-01-build $T/prompt-01-fix"
 setup; RV="review/$M/1=EDIT" run
 check "reviewer that edits the worktree fails the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $E/stage.json)\" = failedreview1 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'changed HEAD or the worktree'"
-setup; RV="quality/$M/1=COMMIT" run
-check "reviewer that changes HEAD fails the ticket in the quality loop" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + .stage' $E/stage.json)\" = failedquality ]"
+setup; RV="review/$M/1=COMMIT" run
+check "reviewer that changes HEAD fails before merge" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + .stage' $E/stage.json)\" = failedreview ]"
 for action in SWITCH DETACH; do
   setup; RV="review/$M/1=$action" run
   check "reviewer $action at the same commit fails before landing" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'changed HEAD or the worktree'"
 done
-setup; REVIEWERS="codex:m1 codex:m2" RV="review/m2/1=CRASH" run
-check "second reviewer's crash names its diagnostic log" "[ $rc -ne 0 ] && [ \"\$(jq -r '.\"01\".log' $E/stage.json)\" = $E/logs/01-review-r1-2.log ] && grep -q 'reviewer diagnostic' \"\$(jq -r '.\"01\".log' $E/stage.json)\""
+
+setup; RV="review/$M/1=CRASH" run
+check "reviewer's crash names its diagnostic log" "[ $rc -ne 0 ] && [ \"\$(jq -r '.\"01\".log' $E/stage.json)\" = $E/logs/01-review-r1-1.log ] && grep -q 'reviewer diagnostic' \"\$(jq -r '.\"01\".log' $E/stage.json)\""
 setup; RV="review/$M/1=NOVERDICT" run
 check "missing verdict fails the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && jq -r '.\"01\".reason' $E/stage.json | grep -q VERDICT && [ -s \"\$(jq -r '.\"01\".log' $E/stage.json)\" ]"
 for action in EXTRA DUPLICATE; do
@@ -384,15 +411,12 @@ setup; RV="review/$M/1=FINDINGS" NO_FIX_COMMIT=1 run
 check "fixer must commit its changes" "[ $rc -ne 0 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'fixer made no commit'"
 setup; RV="$(for r in $(seq 1 15); do printf "review/%s/%s=FINDINGS " "$M" "$r"; done)" run
 check "findings after 15 rounds fail the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + (.round|tostring)' $E/stage.json)\" = failed15 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q '15 rounds' && [ \$(git -C $T/proj log --all --format=%s | grep -c '^Fix$') = 14 ]"
-setup; REVIEWERS="codex:m1 codex:m2" RV="review/m2/1=FINDINGS" run
-check "several reviewers: one with findings makes the round not clean; fixer gets both reviews" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && grep -q FINDING-m2-review-r1 $T/fixer.in && grep -q 'no findings' $T/fixer.in && [ \"\$(grep -c '^codex.* -C [^ ]*/01 ' $T/cli.log)\" = 8 ]"
 
-setup; REVIEWERS="codex:m1 codex:m2" RV="review/m1/1=FINDINGS review/m2/1=FINDINGS" run
-check "several reviewers: fixer receives findings from each reviewer" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && grep -q FINDING-m1-review-r1 $T/fixer.in && grep -q FINDING-m2-review-r1 $T/fixer.in"
+echo "== worker and judge roles"
+setup; WORKER=claude:worker-test:low JUDGE=codex:judge-test:high FAKE=conflict run
+check "role overrides choose the CLI, model and effort" "grep -q 'codex.*-m judge-test.*model_reasoning_effort=\"high\"' $T/cli.log && grep -q 'claude.*--model worker-test --effort low' $T/cli.log && [ \"\$(st 01)\" = done ]"
 
-echo "== role override uses codex"
-setup; IMPLEMENTER=codex:gpt-x:low run
-check "codex ran with model and effort" "grep -q 'codex.*-m gpt-x.*model_reasoning_effort=\"low\"' $T/cli.log && [ \"\$(st 01)\" = done ]"
+check "Claude worker gets skill file paths" "grep -qF '$HOME/.claude/skills/tdd/SKILL.md' $T/prompt-01-build && grep -qF '$HOME/.claude/skills/code-review/SKILL.md' $T/prompt-01-review"
 
 echo "== fresh build repairs a failing base check"
 setup; touch base-bad; sed_in .claude/skills/v/verify.sh 's/\[ ! -f bad \]/[ ! -f bad ] \&\& [ ! -f base-bad ]/'
@@ -451,7 +475,7 @@ echo "== safe landing"
 setup; git config merge.ff only; FAKE=advance REQUIRE_MAIN=1 run
 check "main is merged before verification with merge.ff=only" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ -f $T/proj/main-change ]"
 setup; echo base >shared.txt; git add shared.txt; git commit -qm base; FAKE=conflict REQUIRE_MAIN=1 run
-check "merger resolves and commits a conflict before verification" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/proj/shared.txt)\" = main ] && grep -q 'claude.*claude-opus-5-5' $T/cli.log"
+check "merger resolves and commits a conflict before verification" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/proj/shared.txt)\" = main ] && grep -q 'claude.*--model claude-opus-5-5 --effort medium' $T/cli.log"
 setup; FAKE=verifyfail run
 check "failed verification leaves main and ticket untouched" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.set.stage' $E/stage.json)\" = verify ] && [ ! -f $E/halt ]"
 setup; FAKE=race run; unset FAKE
@@ -463,19 +487,15 @@ check "failed main check keeps its specific failure reason" "[ \"\$(jq -r '.set.
 run
 check "halt prevents later landing" "[ $rc -ne 0 ] && grep -q halted $T/run.log && [ \"\$(st 02)\" = ready-for-agent ]"
 echo "== resume and retry"
-setup; RV="quality/$M/1=FINDINGS tests/$M/1=CRASH" run
-(cd "$T/proj" && "${F[@]}" retry "$S" 01); run
-check "a quality fix invalidates the earlier review on retry" "[ $rc -eq 0 ] && [ \"\$(cat $T/cnt-review-$M)\" = 3 ] && [ \"\$(cat $T/cnt-quality-$M)\" = 3 ]"
-setup; RV="tests/$M/1=CRASH" run
-first_review="$(cat "$T/cnt-review-$M")"; first_quality="$(cat "$T/cnt-quality-$M")"
+setup; FAIL_MERGE_CHECK=1 run
 (cd "$T/proj" && "${F[@]}" retry "$S" 01); retry_rc=$?
 run
 check "retry skips the passed build" "[ \$(jq -s '[.[] | select(.ticket == \"01\" and .stage == \"build\" and .outcome == \"passed\")] | length' $E/timeline.jsonl) = 1 ]"
-check "retry resumes without rebuilding or repeating passed reviews" "[ $retry_rc -eq 0 ] && [ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/cnt-review-$M)\" = $((first_review + 1)) ] && [ \"\$(cat $T/cnt-quality-$M)\" = $((first_quality + 1)) ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
-setup; RV="tests/$M/1=CRASH" run
+check "retry skips the passed review and lands" "[ $retry_rc -eq 0 ] && [ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/cnt-review-$M)\" = 2 ]"
+setup; FAIL_MERGE_CHECK=1 run
 (cd "$T/work/proj/feat/01" && echo extra >extra && git add extra && git commit -qm Extra)
 (cd "$T/proj" && "${F[@]}" retry "$S" 01); run
-check "a new branch commit reruns both passed reviews" "[ $rc -eq 0 ] && [ \"\$(cat $T/cnt-review-$M)\" = 3 ] && [ \"\$(cat $T/cnt-quality-$M)\" = 3 ]"
+check "a new branch commit reruns the review before landing" "[ $rc -eq 0 ] && [ \"\$(cat $T/cnt-review-$M)\" = 3 ]"
 setup; FAKE=verifyfail run; unset FAKE
 first_review="$(cat "$T/cnt-review-$M")"
 (cd "$T/proj" && "${F[@]}" retry "$S" set); retry_rc=$?

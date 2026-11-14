@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] The build, ticket review and fix prompts are the texts in the "Prompts" section of the spec, with no added instruction
 - [ ] The build prompt names the `tdd` skill and contains no "poteto mode", no test rules of the factory and no instruction to run the full test command

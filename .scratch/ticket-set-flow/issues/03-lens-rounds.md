@@ -6,10 +6,10 @@
 
 **Status:** ready-for-agent
 
+- [ ] The lens prompts are the texts in the "Prompts" section of the spec, with no added instruction
 - [ ] After the last merge, five reviewers start in parallel, one for each lens in the spec table, and each prompt names its skill
-- [ ] Each lens prompt names the diff from `main`, the spec and the tickets, and limits the report to code that the diff adds or changes and to required behaviour that the diff does not deliver
-- [ ] The test lens prompt names `principle-test-behavior-not-implementation` and tells the reviewer to report each tautological test
-- [ ] Each lens numbers its findings and ends with the verdict line; a missing verdict line or a changed worktree fails the stage
+- [ ] The test lens prompt names `principle-test-behavior-not-implementation` and has the line "No tautological test"
+- [ ] A missing verdict line or a changed worktree fails the stage
 - [ ] One fixer gets the findings of all lenses and the paths of the earlier rounds, and commits
 - [ ] After a fix, all five lenses run again; the stage passes only when all are clean on the same commit
 - [ ] The round limit of 15 fails the set stage, and nothing lands

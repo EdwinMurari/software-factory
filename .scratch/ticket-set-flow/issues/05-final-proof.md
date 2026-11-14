@@ -6,12 +6,12 @@
 
 **Status:** ready-for-agent
 
+- [ ] The proof and interrogate prompts are the texts in the "Prompts" section of the spec, with no added instruction
 - [ ] The proof starts a worker agent that runs the project's full test command and proves the set with the verify skill
-- [ ] The proof then starts one judge agent, and its prompt gives the path of the `interrogate` skill file, the diff from `main` as the scope, and the spec and tickets as the intent
-- [ ] The prompt names two seats on the worker model and gives the seat command without a sandbox
-- [ ] The prompt tells the parent to start both seats in one foreground command and wait for them, and to ignore the pstack models rule file
+- [ ] The proof then starts one judge agent with the interrogate prompt, and the seat command in it is the worker role's command line
 - [ ] Findings that the parent keeps go to a fixer with no ruling
-- [ ] Findings that the parent drops are kept in the evidence and listed by the status command
+- [ ] The interrogate report is committed with the rulings at landing
+- [ ] The seat worktrees are under the evidence folder, and none remains after the fix
 - [ ] When the proof changes the integration branch, the lenses run again before the set can land
 - [ ] When the proof changes nothing and keeps no finding, the set lands
 - [ ] The preflight fails with a clear message when the `interrogate` skill or the skill that it uses for the fan-out is not installed

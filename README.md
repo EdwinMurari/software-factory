@@ -42,4 +42,8 @@ The worker builds each ticket with `tdd`, then runs a `code-review` loop against
 
 Use `WORKER` and `JUDGE` to override the role defaults when you start the factory. Both use `cli:model[:effort]`. The worker defaults to `codex:gpt-6.1-sol:medium`. The judge defaults to `claude:claude-opus-5-5:medium`. A Claude worker reads its skills from `~/.claude/skills/<skill>/SKILL.md`.
 
-After all tickets merge, the factory verifies the set and lands it on local `main` in one fast-forward. It does not push, release, or deploy.
+After all tickets merge, the factory runs five lenses. A lens is one read-only review of `git diff main...HEAD` using a specific skill. The five skills are `code-review`, `thermo-nuclear-review`, `thermo-nuclear-code-quality-review`, `performance-optimization`, and `principle-test-behavior-not-implementation`. Install each skill for the worker CLI before you start a run.
+
+In each round, all five lenses review the same integration commit in parallel. One worker commits fixes for the round, then all five lenses review the new commit. `factory status` and the timeline show the stage and round. The set fails if findings remain after round 15.
+
+When all five lenses report a clean round, the factory verifies the set and lands it on local `main` in one fast-forward. It does not push, release, or deploy.

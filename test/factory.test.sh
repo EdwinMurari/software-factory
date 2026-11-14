@@ -39,21 +39,35 @@ done
 p="$(cat)"
 cd "$dir" || exit 1
 case "$p" in
+  *"to review git diff main...HEAD"*) kind=lens ;;
   *"VERDICT:"*) kind=review ;;
   *"Fix every finding"*) kind=fix ;;
   *"Prove the ticket"*) kind=proof ;;
   *"Resolve the merge conflicts"*) kind=merge ;;
   *) kind=build ;;
 esac
-printf '%s\n' "$p" >>"$FAKE_STATE/prompt-${PWD##*/}-$kind"
+[ "$kind" = lens ] || printf '%s\n' "$p" >>"$FAKE_STATE/prompt-${PWD##*/}-$kind"
 result="$(run_fake() {
-  if [ "$kind" = review ]; then
-    case "$p" in
-      *"code-review"*) skill=review ;;
-      *"quality-review"*) skill=quality ;;
-      *) skill=tests ;;
+  if [ "$kind" = review ] || [ "$kind" = lens ]; then
+    case "$kind:$p" in
+      lens:*"code-review"*) skill=scope ;;
+      lens:*"thermo-nuclear-review"*) skill=defects ;;
+      lens:*"thermo-nuclear-code-quality-review"*) skill=quality ;;
+      lens:*"performance-optimization"*) skill=performance ;;
+      lens:*"principle-test-behavior-not-implementation"*) skill=tests ;;
+      review:*) skill=review ;;
+      *) echo "unexpected lens prompt" >&2; exit 1 ;;
     esac
+    if [ "$kind" = lens ]; then
+      printf '%s\n' "$p" >>"$FAKE_STATE/prompt-${SET_NAME:-feat}-$skill"
+      git rev-parse HEAD >>"$FAKE_STATE/head-${SET_NAME:-feat}-$skill"
+      if [ "${LENS_BARRIER:-}" = 1 ]; then
+        touch "$FAKE_STATE/lens-started-$skill"
+        while [ ! -e "$FAKE_STATE/lens-release" ]; do sleep 0.05; done
+      fi
+    fi
     # Review: RV is a list of KEY=ACTION, KEY = skill/model/round. Default CLEAN. Actions: CLEAN FINDINGS NOVERDICT EDIT COMMIT.
+    if [ "$kind" = lens ]; then skill="${SET_NAME:-feat}-$skill"; fi
     n=$(( $(cat "$FAKE_STATE/cnt-$skill-$model" 2>/dev/null || echo 0) + 1 )); echo $n >"$FAKE_STATE/cnt-$skill-$model"
     # REVIEW_BARRIER=1 holds the first review; REVIEW_BARRIER=<ticket> holds only that ticket's review.
     if [ -n "${REVIEW_BARRIER:-}" ] && { [ "$REVIEW_BARRIER" = 1 ] || [ "$REVIEW_BARRIER" = "${dir##*/}" ]; }; then
@@ -154,7 +168,7 @@ chmod +x "$T/bin/"*
 
 # setup [no-env|no-skill]: a main checkout with a ticket set and a fake verify skill.
 setup() {
-  rm -rf "$T/proj" "$T/work" "$T/cli.log" "$T"/prompt-* "$T"/cnt-* "$T"/snap-* "$T"/seen-* "$T/prove.log" "$T/status-at-prove" "$T/raced"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
+  rm -rf "$T/proj" "$T/work" "$T/cli.log" "$T"/prompt-* "$T"/cnt-* "$T"/snap-* "$T"/seen-* "$T"/head-* "$T"/lens-started-* "$T/lens-release" "$T/prove.log" "$T/status-at-prove" "$T/raced"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
   git init -q -b main; git config user.email t@t; git config user.name t
   mkdir -p .scratch/feat/issues .claude/skills/v
   echo spec >.scratch/feat/spec.md
@@ -171,7 +185,14 @@ setup() {
 st() { grep -m1 Status "$T/proj/.scratch/feat/issues/$1-"*.md | sed 's/.*:\** *//'; }
 export FAKE_EVID="$T/proj/.scratch/feat/factory"
 export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T/projects" FAKE_STATE="$T" FAKE_MAIN="$T/proj" HEARTBEAT_SECS=1
-unset WORKER JUDGE IMPLEMENTER REVIEWERS MERGER MEMINFO MEM_MIN_KIB MEM_POLL_SECS MEM_ACK_FILE
+export HOME="$T/home"
+unset CODEX_HOME WORKER JUDGE IMPLEMENTER REVIEWERS MERGER MEMINFO MEM_MIN_KIB MEM_POLL_SECS MEM_ACK_FILE
+for skill in code-review thermo-nuclear-review thermo-nuclear-code-quality-review performance-optimization principle-test-behavior-not-implementation; do
+  for skilldir in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
+    mkdir -p "$skilldir/$skill"
+    printf '# fake skill\n' >"$skilldir/$skill/SKILL.md"
+  done
+done
 F=(bash "$SRC"); S=.scratch/feat; E="$T/proj/.scratch/feat/factory"
 ok=1; check() { if eval "$2"; then echo "  ok: $1"; else echo "  FAIL: $1"; ok=0; fi; }
 run() { (cd "$T/proj" && "${F[@]}" run "${1:-$S}") >"$T/run.log" 2>&1; rc=$?; }
@@ -384,7 +405,7 @@ echo "== ticket review loop"
 M=gpt-6.1-sol
 setup; RV="review/$M/1=FINDINGS review/$M/2=FINDINGS" run
 check "one loop passes after two fixes and the ticket lands" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Fix$') = 2 ]"
-check "timeline shows only the code review before merge" "[ \"\$(jq -rs 'map(select(.ticket == \"01\" and .outcome != \"started\") | .stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'build:0:passed review:1:findings review:2:findings review:3:clean merge:0:passed' ] && [ \"\$(jq -rs 'map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'verify:passed land:passed' ]"
+check "timeline shows only the code review before merge" "[ \"\$(jq -rs 'map(select(.ticket == \"01\" and .outcome != \"started\") | .stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'build:0:passed review:1:findings review:2:findings review:3:clean merge:0:passed' ] && [ \"\$(jq -rs 'map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'lenses:clean verify:passed land:passed' ]"
 check "snapshot showed the loop and round while reviewing" "[ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $T/snap-review-1-$M)\" = runningreview1 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-review-2-$M)\" = review2 ]"
 check "the fixer gets the current review and each earlier round" "grep -qF 'Fix every finding in $E/logs/01-review-r1-1.md.' $T/prompt-01-fix && grep -qF 'Fix every finding in $E/logs/01-review-r2-1.md. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: $E/logs/01-review-r1-1.md.' $T/prompt-01-fix"
 check "ticket review uses the integration diff and the ticket as its spec" "grep -qFx 'Use the code-review skill on git diff integration/feat...HEAD. The spec source is the ticket $S/issues/01-t.md.' $T/prompt-01-review"
@@ -411,6 +432,63 @@ setup; RV="review/$M/1=FINDINGS" NO_FIX_COMMIT=1 run
 check "fixer must commit its changes" "[ $rc -ne 0 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'fixer made no commit'"
 setup; RV="$(for r in $(seq 1 15); do printf "review/%s/%s=FINDINGS " "$M" "$r"; done)" run
 check "findings after 15 rounds fail the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + (.round|tostring)' $E/stage.json)\" = failed15 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q '15 rounds' && [ \$(git -C $T/proj log --all --format=%s | grep -c '^Fix$') = 14 ]"
+
+echo "== lens rounds"
+setup
+(cd "$T/proj" && LENS_BARRIER=1 exec "${F[@]}" run "$S") >"$T/run.log" 2>&1 & runner=$!
+for _ in $(seq 100); do
+  [ -f "$T/lens-started-scope" ] && [ -f "$T/lens-started-defects" ] && [ -f "$T/lens-started-quality" ] && [ -f "$T/lens-started-performance" ] && [ -f "$T/lens-started-tests" ] && break
+  kill -0 "$runner" 2>/dev/null || break
+  sleep 0.05
+done
+status="$(cd "$T/proj" && "${F[@]}" status "$S")"; status_rc=$?
+check "all five lenses start on the same commit before verification" "[ -f $T/lens-started-scope ] && [ -f $T/lens-started-defects ] && [ -f $T/lens-started-quality ] && [ -f $T/lens-started-performance ] && [ -f $T/lens-started-tests ] && [ \$(sort -u $T/head-feat-* | wc -l) = 1 ] && [ ! -e $T/prove.log ]"
+check "running set status shows the lens round" "[ $status_rc = 3 ] && grep -qFx 'set: running: lenses, round 1' <<<'$status'"
+touch "$T/lens-release"; wait "$runner"; rc=$?
+check "clean lenses allow verification and landing" "[ $rc = 0 ] && [ \"\$(st 01)\$(st 02)\" = donedone ] && jq -se 'map(select(.ticket == \"set\" and .outcome != \"started\")) | .[0] | .stage == \"lenses\" and .round == 1 and .outcome == \"clean\"' $E/timeline.jsonl >/dev/null"
+
+check "each lens gets the specified skill and the full-set prompt" '
+  (for pair in scope:code-review defects:thermo-nuclear-review quality:thermo-nuclear-code-quality-review performance:performance-optimization tests:principle-test-behavior-not-implementation; do
+    grep -qFx "Use the ${pair#*:} skill to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. The spec is $S/spec.md and the tickets are in $S/issues. Earlier rulings: none." "$T/prompt-feat-${pair%:*}" || exit 1
+  done) &&
+    grep -qFx "Review the tests in the diff. No tautological test." "$T/prompt-feat-tests" &&
+    grep -qFx "Do not measure or optimise. Check the diff against the patterns that the skill lists." "$T/prompt-feat-performance"
+'
+
+setup; RV="feat-scope/$M/1=FINDINGS feat-tests/$M/1=FINDINGS feat-defects/$M/2=FINDINGS" run
+check "one fixer gets all findings and earlier rounds before every lens reviews the fix" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
+    [ "$(grep -c "^Fix every finding" "$T/prompt-set-fix")" = 2 ] &&
+    grep -qE "^Fix every finding in .*r1-code-review.md, .*r1-principle-test-behavior-not-implementation.md" "$T/prompt-set-fix" &&
+    grep -qE "^Fix every finding in .*r2-thermo-nuclear-review.md.*Earlier rounds: .*r1-code-review.md, .*r1-principle-test-behavior-not-implementation.md" "$T/prompt-set-fix" &&
+    [ "$(sort -u "$T/head-feat-scope" | wc -l)" -eq 3 ] &&
+    (for skill in defects quality performance tests; do cmp -s "$T/head-feat-scope" "$T/head-feat-$skill" || exit 1; done)
+'
+for action in NOVERDICT EDIT SWITCH; do
+  setup; RV="feat-tests/$M/1=$action" run
+  status="$(cd "$T/proj" && "${F[@]}" status "$S")"; status_rc=$?
+  check "lens $action fails the set before verification or landing" '
+    [ "$rc" -ne 0 ] && [ "$status_rc" -eq 1 ] && [ "$(st 01)$(st 02)" = ready-for-agentready-for-agent ] &&
+      [ "$(git -C "$T/proj" rev-list --count main)" -eq 1 ] && [ ! -e "$T/prove.log" ] &&
+      grep -q "^set: failed at lenses, round 1:" <<<"$status"
+  '
+done
+setup; RV="$(for r in $(seq 1 15); do printf 'feat-quality/%s/%s=FINDINGS ' "$M" "$r"; done)" run
+check "15 lens rounds without agreement leave main and tickets untouched" '
+  [ "$rc" -ne 0 ] && [ "$(st 01)$(st 02)" = ready-for-agentready-for-agent ] &&
+    [ "$(git -C "$T/proj" rev-list --count main)" -eq 1 ] && [ ! -e "$T/prove.log" ] &&
+    jq -e ".set | .stage == \"lenses\" and .state == \"failed\" and .round == 15" "$E/stage.json" >/dev/null &&
+    [ "$(grep -c "^Fix every finding" "$T/prompt-set-fix")" -eq 14 ]
+'
+
+setup
+mv "$HOME/.agents/skills/performance-optimization/SKILL.md" "$T/performance-skill"
+run
+check "preflight reports the missing worker lens skill before any work starts" '
+  [ "$rc" -ne 0 ] && grep -q "lens skill.*performance-optimization.*codex" "$T/run.log" &&
+    [ ! -e "$E" ] && [ ! -e "$T/cli.log" ]
+'
+mv "$T/performance-skill" "$HOME/.agents/skills/performance-optimization/SKILL.md"
 
 echo "== worker and judge roles"
 setup; WORKER=claude:worker-test:low JUDGE=codex:judge-test:high FAKE=conflict run
@@ -501,6 +579,7 @@ first_review="$(cat "$T/cnt-review-$M")"
 (cd "$T/proj" && "${F[@]}" retry "$S" set); retry_rc=$?
 run
 check "retry of a failed verification proves again without repeating the tickets" "[ $retry_rc -eq 0 ] && [ $rc -eq 0 ] && [ \"\$(st 01)\$(st 02)\" = donedone ] && [ \"\$(cat $T/cnt-review-$M)\" = $first_review ] && [ \$(wc -l <$T/prove.log) = 2 ] && [ \$(jq -s '[.[] | select(.ticket == \"01\" and .stage == \"merge\" and .outcome == \"passed\")] | length' $E/timeline.jsonl) = 1 ]"
+check "retry of a failed verification reuses the clean lens round on the same commit" '[ "$(wc -l <"$T/head-feat-scope")" -eq 1 ]'
 setup; sed_in .claude/skills/v/verify.sh 's/\[ ! -f bad \]/[ ! -f bad ] \&\& { [ -z "${MAINFAIL:-}" ] || [ -z "$landed" ]; }/'; git add -A; git commit -qm mainfail
 MAINFAIL=1 run
 (cd "$T/proj" && "${F[@]}" retry "$S" set); retry_rc=$?

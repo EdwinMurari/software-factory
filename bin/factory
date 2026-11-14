@@ -23,6 +23,13 @@ MEM_MIN_KIB="${MEM_MIN_KIB:-2097152}"      # a new ticket waits while free memor
 MEM_POLL_SECS="${MEM_POLL_SECS:-5}"
 MEMINFO="${MEMINFO:-/proc/meminfo}"
 MAX_ROUNDS=15
+LENS_SKILLS=(
+  code-review
+  thermo-nuclear-review
+  thermo-nuclear-code-quality-review
+  performance-optimization
+  principle-test-behavior-not-implementation
+)
 # Non-interactive shells on Berry lack the agent CLIs and Node. Appended, so earlier entries win.
 export PATH="$PATH:/home/berry/.local/bin:/home/berry/.nvm/versions/node/v26.5.0/bin"
 # Berry has no git identity configured; there, agents and landings commit as the identity Berry's history already uses.
@@ -147,10 +154,11 @@ skill_ref() {
 WRITING_TESTS="Run only the tests that you add or change. The full test suite runs in a later stage."
 READ_ONLY="Change no file. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS."
 
-# write_step ID STAGE TASK [ROUND]: run a worker and check its worktree.
+# write_step ID STAGE TASK [ROUND] [LOG]: run a worker and check its worktree.
 write_step() {
   local id=$1 stage=$2 round=${4:-0} logp="$EVIDENCE/logs/$1-$2" before test_scope=""
   [ "$round" -eq 0 ] || logp+="-r$round-fix"
+  logp="${5:-$logp}"
   if [ "$stage" = build ] || [ "$round" -gt 0 ]; then test_scope=$'\n'"$WRITING_TESTS"; fi
   before="$(git -C "$WORK/$id" rev-parse HEAD)"
   agent "$WORKER" "$WORK/$id" "$logp" <<PROMPT || { fail "$id" "$stage" "worker exited non-zero" "$logp.log" "$round"; return 1; }
@@ -273,13 +281,21 @@ verdict() {
   esac
 }
 
+# A clean status alone does not catch a branch switch at the same commit.
+worktree_unchanged() {
+  local wt=$1 head=$2 ref=$3 status
+  [ "$(git -C "$wt" rev-parse HEAD)" = "$head" ] &&
+    [ "$(git -C "$wt" symbolic-ref -q HEAD || true)" = "$ref" ] &&
+    status="$(git --no-optional-locks -C "$wt" status --porcelain)" && [ -z "$status" ]
+}
+
 # read_step ID STAGE ROLE LOG ROUND <<<PROMPT: run a read-only agent and return its verdict.
 read_step() {
   local id=$1 stage=$2 role=$3 logp=$4 round=$5 wt="$WORK/$1" head ref rc=0
   head="$(git -C "$wt" rev-parse HEAD)"
   ref="$(git -C "$wt" symbolic-ref -q HEAD || true)"
   agent "$role" "$wt" "$logp" || { fail "$id" "$stage" "a reviewer exited non-zero" "$logp.log" "$round"; return 1; }
-  if [ "$(git -C "$wt" rev-parse HEAD)" != "$head" ] || [ "$(git -C "$wt" symbolic-ref -q HEAD || true)" != "$ref" ] || [ -n "$(git --no-optional-locks -C "$wt" status --porcelain)" ]; then
+  if ! worktree_unchanged "$wt" "$head" "$ref"; then
     fail "$id" "$stage" "a reviewer changed HEAD or the worktree" "$logp.log" "$round"; return 1
   fi
   verdict "$logp.md" || rc=$?
@@ -391,6 +407,74 @@ set_merge_main() {
   stage_end set merge
 }
 
+# An entire round reads the same worktree. Collect all exits before checking its state or parsing verdicts.
+lens_round() {
+  local round=$1 logs_dir=$2 wt="$WORK/set" head ref logp skill extra i rc failed_log=""
+  local pids=() logs=()
+  head="$(git -C "$wt" rev-parse HEAD)" || return 1
+  ref="$(git -C "$wt" symbolic-ref -q HEAD)" || return 1
+  for skill in "${LENS_SKILLS[@]}"; do
+    logp="$logs_dir/r$round-$skill"
+    extra=""
+    case "$skill" in
+      performance-optimization) extra=$'\nDo not measure or optimise. Check the diff against the patterns that the skill lists.' ;;
+      principle-test-behavior-not-implementation) extra=$'\nReview the tests in the diff. No tautological test.' ;;
+    esac
+    agent "$WORKER" "$wt" "$logp" <<PROMPT &
+Use $(skill_ref "$WORKER" "$skill") to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. The spec is $SET/spec.md and the tickets are in $SET/issues. Earlier rulings: none.$extra
+$READ_ONLY
+PROMPT
+    pids+=("$!")
+    logs+=("$logp")
+  done
+  for i in "${!pids[@]}"; do
+    if ! wait "${pids[$i]}" && [ -z "$failed_log" ]; then
+      failed_log="${logs[$i]}.log"
+    fi
+  done
+  if [ -n "$failed_log" ]; then
+    fail set lenses "a reviewer exited non-zero" "$failed_log" "$round"
+    return 1
+  fi
+  if ! worktree_unchanged "$wt" "$head" "$ref"; then
+    fail set lenses "a reviewer changed HEAD or the worktree" "" "$round"
+    return 1
+  fi
+  LENS_FINDINGS=()
+  for logp in "${logs[@]}"; do
+    rc=0; verdict "$logp.md" || rc=$?
+    case "$rc" in
+      1) fail set lenses "a reviewer did not end with exactly one VERDICT line" "$logp.md" "$round"; return 1 ;;
+      2) LENS_FINDINGS+=("$logp.md") ;;
+    esac
+  done
+}
+
+set_lenses() {
+  local round earlier="" findings logs_dir
+  local LENS_FINDINGS=()
+  marker_passed set lenses && return 0
+  logs_dir="$(mktemp -d "$EVIDENCE/logs/set-lenses.XXXXXX")" || return 1
+  for ((round = 1; round <= MAX_ROUNDS; round++)); do
+    stage_start set lenses "$round" && lens_round "$round" "$logs_dir" || return 1
+    if [ "${#LENS_FINDINGS[@]}" -eq 0 ]; then
+      stage_end set lenses clean "$round" && mark_passed set lenses
+      return
+    fi
+    stage_end set lenses findings "$round" || return 1
+    printf -v findings '%s, ' "${LENS_FINDINGS[@]}"
+    findings="${findings%, }"
+    if [ "$round" -eq "$MAX_ROUNDS" ]; then
+      fail set lenses "findings remain after $MAX_ROUNDS rounds" "${LENS_FINDINGS[0]}" "$round"
+      return 1
+    fi
+    stage_start set fix "$round" || return 1
+    write_step set fix "Fix every finding in $findings. The ticket is $SET/issues and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "$logs_dir/r$round-fix" || return 1
+    stage_end set fix passed "$round" || return 1
+    earlier="${earlier:+$earlier, }$findings"
+  done
+}
+
 # set_verify: the verification runs one time, on the integration branch, after all tickets are merged.
 set_verify() {
   marker_passed set verify && return 0
@@ -449,9 +533,10 @@ set_land() {
 # If main moves after the proof, main is merged in and the proof runs again on the new commit.
 set_job() {
   local ids round rc
+  set +m  # The set job already has its own process group. Keep all lens agents in it for cleanup.
   ids="$(merged_ids)"
   for round in $(seq 1 "$MAX_ROUNDS"); do
-    set_merge_main && set_verify && heartbeat_alive set || return 1
+    set_merge_main && set_lenses && set_verify && heartbeat_alive set || return 1
     rc=0; set_land $ids || rc=$?
     [ "$rc" -eq 2 ] || return "$rc"
   done
@@ -465,6 +550,14 @@ heartbeat_alive() {
 
 
 # ---- preflight ----
+lens_skill_installed() {
+  local cli=$1 skill=$2
+  case "$cli" in
+    claude) [ -f "$HOME/.claude/skills/$skill/SKILL.md" ] ;;
+    codex) [ -f "$HOME/.agents/skills/$skill/SKILL.md" ] || [ -f "${CODEX_HOME:-$HOME/.codex}/skills/$skill/SKILL.md" ] ;;
+  esac
+}
+
 preflight() {
   ! synced_copy || die "$MAIN is a Syncthing copy of a Berry project. Landing here would commit to a synced main: run it on Berry"
   git -C "$SETDIR" rev-parse --show-toplevel >/dev/null 2>&1 || die "$SETDIR is not in a Git repository"
@@ -497,8 +590,11 @@ preflight() {
          || die "$VERIFY_SKILL is not committed on main, so worktrees would lack it. Commit it first (or point VERIFY_SKILL at an absolute path outside the repo)" ;;
   esac
   VERIFY="$VERIFY_SKILL/verify.sh"   # relative, so it resolves inside each worktree
-  local role
+  local role skill worker_cli="${WORKER%%:*}"
   for role in "$WORKER" "$JUDGE"; do command -v "${role%%:*}" >/dev/null || die "${role%%:*} CLI not found"; done
+  for skill in "${LENS_SKILLS[@]}"; do
+    lens_skill_installed "$worker_cli" "$skill" || die "missing lens skill $skill for $worker_cli on this host"
+  done
   [ ! -f "$EVIDENCE/halt" ] || die "$FEATURE is halted after a landing failed"
 }
 
@@ -560,7 +656,7 @@ start_job() {
   else ticket_state "$1" running build 0 || return 1; ( ticket_job "$1" ) &
   fi
   JOBS[$!]=$1
-  if [ "$1" = set ]; then log "start: the ticket set's merge, verification and landing"; else log "start: $1; worker $WORKER"; fi
+  if [ "$1" = set ]; then log "start: the ticket set's lenses, verification and landing"; else log "start: $1; worker $WORKER"; fi
 }
 stop_job_processes() {
   local pid=$1
@@ -676,7 +772,7 @@ state_line() {
   elif [ "$st" = running ]; then
     line="running: $(jq -r --arg id "$1" '.[$id] | .stage + (if .round > 0 then ", round \(.round)" else "" end)' <<<"$snap")"
   elif [ "$st" = failed ]; then
-    line="failed at $(jq -r --arg id "$1" '.[$id] | "\(.stage): \(.reason // "no reason recorded")" + (if .log then " (log: \(.log))" else "" end)' <<<"$snap")"; failed=1
+    line="failed at $(jq -r --arg id "$1" '.[$id] | "\(.stage)" + (if .round > 0 then ", round \(.round)" else "" end) + ": \(.reason // "no reason recorded")" + (if .log then " (log: \(.log))" else "" end)' <<<"$snap")"; failed=1
   elif [ "$st" = merged ]; then
     line="merged into $INTEGRATION, waits for the set to land"
   else

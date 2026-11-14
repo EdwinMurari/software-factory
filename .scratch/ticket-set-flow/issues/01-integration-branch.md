@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] A run with two independent tickets and one dependent ticket merges all three into one integration branch and lands them on `main` in one fast-forward
 - [ ] A dependent ticket starts when its blocking ticket is merged, and its worktree contains that ticket's commits

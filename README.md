@@ -32,10 +32,10 @@ tmux new-session -d -s factory-feature 'factory run .scratch/<feature>'
 factory status .scratch/<feature>
 ```
 
-Use the viewer to follow the run, or use `factory status` in the terminal. After fixing a failure, retry the affected tickets:
+Use the viewer to follow the run, or use `factory status` in the terminal. After fixing a failure, retry the affected tickets, or `set` for a failed set stage:
 
 ```sh
-factory retry .scratch/<feature> <id>...
+factory retry .scratch/<feature> <id>|set...
 ```
 
-The factory lands completed tickets on local `main`. It does not push, release, or deploy.
+The factory merges each finished ticket into one integration branch, verifies the set one time, and lands it on local `main` in one fast-forward. It does not push, release, or deploy.

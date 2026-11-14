@@ -13,24 +13,28 @@ One vertical slice in a ticket set, with its blocking tickets and a status.
 _Avoid_: Task, issue
 
 **Ready ticket**:
-A ticket with status `ready-for-agent` whose blocking tickets are all done. Only ready tickets are built.
+A ticket with status `ready-for-agent` whose blocking tickets are all done or merged into the integration branch. Only ready tickets are built.
 
 **Run**:
 One invocation of the factory over one ticket set. A later run resumes the same ticket set; evidence belongs to the ticket set, not the run.
 _Avoid_: Job, instance, pipeline
 
 **Stage**:
-Where a ticket is in its path: build, review, quality, tests, verify or land.
+Where a ticket or the ticket set is in its path. A ticket's stages are build, review, quality, tests and merge. The set's stages are merge (of `main` into the integration branch), verify and land.
 _Avoid_: Step, phase
 
 **Review loop**:
 A fresh review of a ticket's branch, then a fresh fix of its findings, repeated until a review is clean or the round limit is reached.
 _Avoid_: Repair loop
 
+**Integration branch**:
+The one branch, `integration/<feature>`, that collects the tickets of a run. Each ticket branch starts from it, and each finished ticket merges into it after the fast check passes. A dependent ticket starts after its blocker merges, so it contains the blocker's commits. A rerun reuses the branch.
+_Avoid_: Staging branch, release branch
+
 **Landing**:
-Bringing one finished ticket onto local `main`: merge `main` in, verify, fast-forward, mark done. Only one ticket lands at a time.
+Bringing the whole integration branch onto local `main`, after every ticket has merged: merge `main` in, verify one time, fast-forward `main`, then mark all merged tickets done in one commit. If `main` moves after the proof, the factory merges it and proves again. Nothing lands when a ticket fails. Only one set lands at a time.
 _Avoid_: Delivery, integration, merge
 
 **Verification**:
-Proof of a ticket's behaviour on a real running instance, through the project's verify skill. Every project has one.
+Proof of the ticket set's behaviour on the integration branch, on a real running instance, through the project's verify skill. Every project has one.
 _Avoid_: Acceptance check

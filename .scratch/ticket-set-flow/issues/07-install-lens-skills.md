@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-human
+**Status:** done
 
 - [ ] `performance-optimization` is in the shared skill catalogue and installed on Berry and on the Mac
 - [ ] `tdd`, `code-review`, `thermo-nuclear-review`, `thermo-nuclear-code-quality-review`, `principle-test-behavior-not-implementation`, `interrogate` and `arena` are installed for the Codex CLI and the Claude CLI on each host

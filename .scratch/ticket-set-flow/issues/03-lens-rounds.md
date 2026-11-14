@@ -4,7 +4,7 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] The lens prompts are the texts in the "Prompts" section of the spec, with no added instruction
 - [ ] After the last merge, five reviewers start in parallel, one for each lens in the spec table, and each prompt names its skill

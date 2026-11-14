@@ -40,6 +40,7 @@ p="$(cat)"
 cd "$dir" || exit 1
 case "$p" in
   "Rule on every finding"*) kind=ruling ;;
+  "Read "*"/interrogate/SKILL.md and follow it."*) kind=interrogate ;;
   *"to review git diff main...HEAD"*) kind=lens ;;
   *"VERDICT:"*) kind=review ;;
   *"Fix every finding"*) kind=fix ;;
@@ -49,6 +50,25 @@ case "$p" in
 esac
 [ "$kind" = lens ] || printf '%s\n' "$p" >>"$FAKE_STATE/prompt-${PWD##*/}-$kind"
 result="$(run_fake() {
+  if [ "$kind" = interrogate ]; then
+    proof_dir="$(sed -n "s/^Put each seat's worktree under \(.*\)\. Write the output to .*$/\1/p" <<<"$p")"
+    report="$(sed -n 's/^.*Write the output to \(.*\)\.$/\1/p' <<<"$p")"
+    [ -n "$proof_dir" ] && [ -n "$report" ] || exit 1
+    if [ "${INTERROGATE:-}" = fail ] || { [ "${INTERROGATE:-}" = findings ] && [ ! -e "$FAKE_STATE/proof-fixed" ]; }; then
+      git worktree add --quiet --detach "$proof_dir/seat one" HEAD &&
+        git worktree add --quiet --detach "$proof_dir/seat two" HEAD || exit 1
+      printf '%s\n' "$proof_dir" >>"$FAKE_STATE/proof-seats"
+      [ "$INTERROGATE" != fail ] || exit 1
+      printf '## Findings\n\nVerified defect: missing output.\n\n## Dropped\n\nThe second seat could not reproduce the issue.\n' >"$report" || exit 1
+      printf 'VERDICT: FINDINGS\n'
+      return
+    fi
+    git rev-parse HEAD >>"$FAKE_STATE/interrogate.log"
+    [ "${INTERROGATE:-}" != missing ] || { printf 'VERDICT: CLEAN\n'; return; }
+    printf '## Findings\n\nNo verified findings.\n\n## Dropped\n\nThe second seat could not reproduce the issue.\n' >"$report" || exit 1
+    printf 'VERDICT: CLEAN\n'
+    return
+  fi
   if [ "$kind" = ruling ]; then
     case "${RULING:-FINDINGS}" in
       CLEAN) printf '## Fix\n\n## Not fixed\n\nFinding disproved by the spec.\nVERDICT: CLEAN\n' ;;
@@ -124,6 +144,11 @@ result="$(run_fake() {
     fi
     [ "${REPAIR_BASE:-}" != 1 ] || rm -f base-bad
     echo built >"built-${PWD##*/}${SET_NAME:+-$SET_NAME}.txt"; [ "${FAKE:-}" = badcheck ] && touch bad; [ "${FAKE:-}" = breakverify ] && printf '#!/usr/bin/env bash\nexit 1\n' >"${BREAKPATH:-verify.sh}"; git add -A; git commit -qm Build ;;
+  *"Fix every finding in "*"/interrogate.md."*)
+    [ -e "$FAKE_STATE/proof-seats" ] && seats="$(tail -n 1 "$FAKE_STATE/proof-seats")" &&
+      [ -d "$seats/seat one" ] && [ -d "$seats/seat two" ] || exit 1
+    echo fixed >proof-output.txt && git add proof-output.txt && git commit -qm 'Fix proved finding' || exit 1
+    touch "$FAKE_STATE/proof-fixed" ;;
   *"Fix every finding"*) [ "${NO_FIX_COMMIT:-}" = 1 ] || { echo fix >>"built-${PWD##*/}${SET_NAME:+-$SET_NAME}.txt"; git add -A; git commit -qm Fix; } ;;
   *"Prove the ticket"*)
     echo "$PWD" >>"$FAKE_STATE/prove.log"
@@ -134,6 +159,17 @@ result="$(run_fake() {
       [ -f "$FAKE_STATE/verified-feat" ] && [ -f "$FAKE_STATE/verified-other" ] || exit 1
     fi
     [ "${FAKE:-}" != verifyfail ] || exit 1
+    verify="$(sed -n 's/^.* Run \(.*\) test one time, in full\..*$/\1/p' <<<"$p")"
+    "$verify" test || exit 1
+    if [ "${VERIFY_FIX:-}" = detached ]; then
+      git switch -q --detach && echo detached >proof-worker.txt &&
+        git add proof-worker.txt && git commit -qm 'Detached proof' || exit 1
+      "$verify" test || exit 1
+    fi
+    if [ "${VERIFY_FIX:-}" = 1 ] && [ ! -f proof-worker.txt ]; then
+      echo verified >proof-worker.txt && git add proof-worker.txt && git commit -qm 'Fix during verification' || exit 1
+      "$verify" test || exit 1
+    fi
     if [ "${FAKE:-}" = race ] && [ ! -e "$FAKE_STATE/raced" ]; then touch "$FAKE_STATE/raced"; (cd "$FAKE_MAIN" && echo race >race.txt && git add race.txt && git commit -qm Race); fi
     [ "${REQUIRE_MAIN:-}" != 1 ] || [ -f main-change ] || exit 1 ;;
   *"Resolve the merge conflicts"*)
@@ -178,7 +214,7 @@ chmod +x "$T/bin/"*
 
 # setup [no-env|no-skill]: a main checkout with a ticket set and a fake verify skill.
 setup() {
-  rm -rf "$T/proj" "$T/work" "$T/cli.log" "$T"/prompt-* "$T"/cnt-* "$T"/snap-* "$T"/seen-* "$T"/head-* "$T"/lens-started-* "$T/lens-release" "$T/prove.log" "$T/status-at-prove" "$T/raced"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
+  rm -rf "$T/proj" "$T/work" "$T/cli.log" "$T"/prompt-* "$T"/cnt-* "$T"/snap-* "$T"/seen-* "$T"/head-* "$T"/lens-started-* "$T/lens-release" "$T/prove.log" "$T/status-at-prove" "$T/raced" "$T/full-test.log" "$T/interrogate.log" "$T/proof-seats" "$T/proof-fixed"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
   git init -q -b main; git config user.email t@t; git config user.name t
   mkdir -p .scratch/feat/issues .claude/skills/v
   echo spec >.scratch/feat/spec.md
@@ -186,7 +222,7 @@ setup() {
   printf '# 02: u\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/02-u.md
   printf '# 03: v\n\n**Blocked by:** None\n\n**Status:** needs-triage\n' >.scratch/feat/issues/03-v.md
   printf '# verify\n' >.claude/skills/v/SKILL.md
-  printf '#!/usr/bin/env bash\nlanded=; [ "$(git rev-parse --abbrev-ref HEAD)" = main ] && landed=1\ncase "$1" in check) [ -z "$landed" ] || touch "$FAKE_STATE/main-checked"; [ -z "${CHECKDIRT:-}" ] || touch late; [ -z "${MAINDIRT:-}" ] || [ -z "$landed" ] || touch late; [ -z "${TRIPHB:-}" ] || [ -z "$landed" ] || { touch "$FAKE_STATE/hbtrip"; for _ in $(seq 100); do [ -e "$FAKE_STATE/hbfailed" ] && break; sleep 0.1; done; }; [ ! -f bad ] && { [ -z "${FAIL_MERGE_CHECK:-}" ] || [[ "$(git branch --show-current)" != integration/* ]]; } ;; test) true ;; esac\n' >.claude/skills/v/verify.sh
+  printf '#!/usr/bin/env bash\nlanded=; [ "$(git rev-parse --abbrev-ref HEAD)" = main ] && landed=1\ncase "$1" in check) [ -z "$landed" ] || touch "$FAKE_STATE/main-checked"; [ -z "${CHECKDIRT:-}" ] || touch late; [ -z "${MAINDIRT:-}" ] || [ -z "$landed" ] || touch late; [ -z "${TRIPHB:-}" ] || [ -z "$landed" ] || { touch "$FAKE_STATE/hbtrip"; for _ in $(seq 100); do [ -e "$FAKE_STATE/hbfailed" ] && break; sleep 0.1; done; }; [ ! -f bad ] && { [ -z "${FAIL_MERGE_CHECK:-}" ] || [[ "$(git branch --show-current)" != integration/* ]]; } ;; test) git rev-parse HEAD >>"$FAKE_STATE/full-test.log" ;; esac\n' >.claude/skills/v/verify.sh
   chmod +x .claude/skills/v/verify.sh
   [ "${1:-}" = no-env ] || echo 'VERIFY_SKILL=.claude/skills/v' >.factory.env
   [ "${1:-}" = no-skill ] && rm -r .claude
@@ -197,7 +233,7 @@ export FAKE_EVID="$T/proj/.scratch/feat/factory"
 export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T/projects" FAKE_STATE="$T" FAKE_MAIN="$T/proj" HEARTBEAT_SECS=1
 export HOME="$T/home"
 unset CODEX_HOME WORKER JUDGE IMPLEMENTER REVIEWERS MERGER MEMINFO MEM_MIN_KIB MEM_POLL_SECS MEM_ACK_FILE
-for skill in code-review thermo-nuclear-review thermo-nuclear-code-quality-review performance-optimization principle-test-behavior-not-implementation; do
+for skill in code-review thermo-nuclear-review thermo-nuclear-code-quality-review performance-optimization principle-test-behavior-not-implementation interrogate arena; do
   for skilldir in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
     mkdir -p "$skilldir/$skill"
     printf '# fake skill\n' >"$skilldir/$skill/SKILL.md"
@@ -213,7 +249,7 @@ check "exit 0" "[ $rc -eq 0 ]"
 check "01 done" "[ \"\$(st 01)\" = done ]"
 check "02 runs after its blocker" "[ \"\$(st 02)\" = done ]"
 check "03 untouched" "[ \"\$(st 03)\" = needs-triage ]"
-check "main has both builds and one status-only commit for both tickets" "[ \$(git -C $T/proj rev-list --count main) -ge 5 ] && [ \"\$(git -C $T/proj show -1 --name-only --format= | tr '\n' ' ')\" = '$S/issues/01-t.md $S/issues/02-u.md ' ]"
+check "main has both builds and one commit with the report and both ticket statuses" "[ \$(git -C $T/proj rev-list --count main) -ge 5 ] && [ \"\$(git -C $T/proj show -1 --name-only --format= | tr '\n' ' ')\" = '$S/interrogate/000001.md $S/issues/01-t.md $S/issues/02-u.md ' ]"
 check "post-landing check runs in main checkout" "[ -f $T/main-checked ]"
 check "main clean" "[ -z \"\$(git -C $T/proj status --porcelain)\" ]"
 check "worktrees and branches removed" "[ -z \"\$(git -C $T/proj branch --list 'ticket/*' 'integration/*')\" ] && [ \$(git -C $T/proj worktree list | wc -l) = 1 ] && [ ! -d $T/work/proj/feat/01 ] && [ ! -d $T/work/proj/feat/set ]"
@@ -225,7 +261,7 @@ heartbeat_state="$(ps -o stat= -p "${heartbeat_pid:-0}" 2>/dev/null || true)"
 check "heartbeat writer has stopped after the run" "[ -n '$heartbeat_pid' ] && { [ -z '$heartbeat_state' ] || [[ '$heartbeat_state' = Z* ]]; } && [ \"\$(cat $E/heartbeat)\" = '$heartbeat_before' ]"
 check "snapshot holds no done or set entry" "[ \"\$(jq -r 'keys | length' $E/stage.json)\" = 0 ]"
 check "build evidence has the final message" "[ \"\$(cat $E/logs/01-build.md)\" = ok ]"
-check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"verify\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
+check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"proof\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
 check "worker defaults to Codex sol at medium effort" "grep -q 'codex.*-m gpt-6.1-sol.*model_reasoning_effort=\"medium\"' $T/cli.log"
 
 echo "== integration branch"
@@ -415,8 +451,8 @@ echo "== ticket review loop"
 M=gpt-6.1-sol
 setup; RV="review/$M/1=FINDINGS review/$M/2=FINDINGS" run
 check "one loop passes after two fixes and the ticket lands" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Fix$') = 2 ]"
-check "ticket review findings never go to the judge" '[ ! -e "$T/prompt-01-ruling" ] && [ ! -e "$T/prompt-02-ruling" ] && ! grep -q "^claude " "$T/cli.log"'
-check "timeline shows only the code review before merge" "[ \"\$(jq -rs 'map(select(.ticket == \"01\" and .outcome != \"started\") | .stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'build:0:passed review:1:findings review:2:findings review:3:clean merge:0:passed' ] && [ \"\$(jq -rs 'map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'lenses:clean verify:passed land:passed' ]"
+check "ticket review findings never go to the judge" '[ ! -e "$T/prompt-01-ruling" ] && [ ! -e "$T/prompt-02-ruling" ]'
+check "timeline shows only the code review before merge" "[ \"\$(jq -rs 'map(select(.ticket == \"01\" and .outcome != \"started\") | .stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'build:0:passed review:1:findings review:2:findings review:3:clean merge:0:passed' ] && [ \"\$(jq -rs 'map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'lenses:clean proof:passed land:passed' ]"
 check "snapshot showed the loop and round while reviewing" "[ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $T/snap-review-1-$M)\" = runningreview1 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-review-2-$M)\" = review2 ]"
 check "the fixer gets the current review and each earlier round" "grep -qF 'Fix every finding in $E/logs/01-review-r1-1.md.' $T/prompt-01-fix && grep -qF 'Fix every finding in $E/logs/01-review-r2-1.md. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: $E/logs/01-review-r1-1.md.' $T/prompt-01-fix"
 check "ticket review uses the integration diff and the ticket as its spec" "grep -qFx 'Use the code-review skill on git diff integration/feat...HEAD. The spec source is the ticket $S/issues/01-t.md.' $T/prompt-01-review"
@@ -618,13 +654,103 @@ echo "== no commits message"; export FAKE=nocommit; setup; run; unset FAKE
 check "reason names the missing commits" "jq -r '.\"01\".reason' $E/stage.json | grep -q 'no commits'"
 unset FAKE
 
+echo "== final proof"
+setup; run
+check "a clean proof lands the judge's report verbatim with the ticket status" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
+  report="$(git -C "$T/proj" diff-tree --no-commit-id --name-only -r main -- "$S/interrogate/")" &&
+  [ -n "$report" ] &&
+  [ "$(git -C "$T/proj" show "main:$report")" = "$(printf "## Findings\n\nNo verified findings.\n\n## Dropped\n\nThe second seat could not reproduce the issue.")" ]
+'
+check "the proof worker tests before the judge receives the two-worker foreground prompt" '
+  [ "$(wc -l <"$T/prove.log")" -eq 1 ] &&
+  [ "$(wc -l <"$T/full-test.log")" -eq 1 ] &&
+  cmp -s "$T/full-test.log" "$T/interrogate.log" &&
+  grep -qFx "Prove the ticket set on a real instance with the verify skill at .claude/skills/v/SKILL.md, run from this worktree. Run .claude/skills/v/verify.sh test one time, in full. If anything fails, fix it, then prove it again. The spec is $S/spec.md and the tickets are in $S/issues. Do not deploy, release or push." "$T/prompt-set-proof" &&
+  grep -qFx "Read $HOME/.claude/skills/interrogate/SKILL.md and follow it. It uses $HOME/.claude/skills/arena/SKILL.md." "$T/prompt-set-interrogate" &&
+  grep -qFx "Scope: git diff main...HEAD. Intent: the spec $S/spec.md and the tickets in $S/issues. Ask no question." "$T/prompt-set-interrogate" &&
+  grep -qE "^Reviewers: two seats\. Ignore every pstack models rule file\. Start both seats in one foreground command and wait for them: codex exec --dangerously-bypass-approvals-and-sandbox -m gpt-6.1-sol -c " "$T/prompt-set-interrogate" &&
+  grep -qFx "VERDICT: CLEAN means that you keep no finding." "$T/prompt-set-interrogate" &&
+  grep -q "^claude .*--model claude-opus-5-5 --effort medium" "$T/cli.log" &&
+  [ "$(wc -l <"$T/prompt-set-interrogate")" -eq 5 ]
+'
+
+setup; INTERROGATE=findings run
+check "a kept finding reaches the fixer directly and its report lands with the clean report" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
+  [ ! -e "$T/prompt-set-ruling" ] &&
+  grep -qE "^Fix every finding in .*/interrogate.md\." "$T/prompt-set-fix" &&
+  [ "$(cat "$T/proj/proof-output.txt")" = fixed ] &&
+  grep -qFx "Verified defect: missing output." "$T/proj/$S/interrogate/000001.md" &&
+  grep -qFx "The second seat could not reproduce the issue." "$T/proj/$S/interrogate/000001.md" &&
+  [ -f "$T/proj/$S/interrogate/000002.md" ] &&
+  [ "$(git -C "$T/proj" worktree list | wc -l)" -eq 1 ] &&
+  [ ! -e "$(cat "$T/proof-seats")/seat one" ] && [ ! -e "$(cat "$T/proof-seats")/seat two" ]
+'
+check "a proof fix sends the changed commit through every lens and full test before it lands" '
+  [ "$(wc -l <"$T/full-test.log")" -eq 2 ] &&
+  [ "$(sort -u "$T/full-test.log" | wc -l)" -eq 2 ] &&
+  for skill in scope defects quality performance tests; do
+    cmp -s "$T/full-test.log" "$T/head-feat-$skill" || exit 1
+  done
+'
+setup; VERIFY_FIX=1 run
+check "a verification commit returns to every lens before interrogate" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
+  [ "$(wc -l <"$T/prove.log")" -eq 1 ] &&
+  [ "$(wc -l <"$T/full-test.log")" -eq 2 ] &&
+  [ "$(wc -l <"$T/interrogate.log")" -eq 1 ] &&
+  [ "$(cat "$T/interrogate.log")" = "$(git -C "$T/proj" rev-parse main^)" ] &&
+  for skill in scope defects quality performance tests; do
+    cmp -s "$T/full-test.log" "$T/head-feat-$skill" || exit 1
+  done
+'
+setup; VERIFY_FIX=detached run
+check "a verification commit outside the integration branch stops proof" '
+  [ "$rc" -ne 0 ] && [ "$(st 01)" = ready-for-agent ] &&
+  [ "$(git -C "$T/proj" rev-list --count main)" -eq 1 ] &&
+  [ ! -e "$T/prompt-set-interrogate" ] &&
+  [ "$(jq -r .set.reason "$E/stage.json")" = "worker left branch integration/feat" ]
+'
+setup; INTERROGATE=fail run
+check "a failed parent leaves main alone and records failure at proof" '
+  [ "$rc" -ne 0 ] && [ "$(st 01)" = ready-for-agent ] &&
+  [ "$(git -C "$T/proj" rev-list --count main)" -eq 1 ] &&
+  [ "$(jq -r .set.stage "$E/stage.json")" = proof ] &&
+  [ -d "$(cat "$T/proof-seats")/seat one" ]
+'
+(cd "$T/proj" && "${F[@]}" retry "$S" set); retry_rc=$?
+run
+check "retry removes stranded seats and reuses verification of the same commit" '
+  [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
+  [ "$(wc -l <"$T/full-test.log")" -eq 1 ] &&
+  [ "$(git -C "$T/proj" worktree list | wc -l)" -eq 1 ] &&
+  [ ! -e "$(cat "$T/proof-seats")/seat one" ] && [ ! -e "$(cat "$T/proof-seats")/seat two" ]
+'
+setup; INTERROGATE=missing run
+check "a clean verdict with no report leaves main unchanged" '
+  [ "$rc" -ne 0 ] && [ "$(st 01)" = ready-for-agent ] &&
+  [ "$(git -C "$T/proj" rev-list --count main)" -eq 1 ] &&
+  [ "$(jq -r .set.reason "$E/stage.json")" = "interrogate did not write a report" ]
+'
+for skill in interrogate arena; do
+  setup
+  skill_file="$HOME/.claude/skills/$skill/SKILL.md"
+  mv "$skill_file" "$skill_file.disabled"
+  run
+  mv "$skill_file.disabled" "$skill_file"
+  check "preflight rejects a missing $skill skill on the judge host" '
+    [ "$rc" -ne 0 ] && grep -q "missing $skill skill .*claude" "$T/run.log" && [ ! -e "$T/cli.log" ]
+  '
+done
+
 echo "== safe landing"
 setup; git config merge.ff only; FAKE=advance REQUIRE_MAIN=1 run
 check "main is merged before verification with merge.ff=only" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ -f $T/proj/main-change ]"
 setup; echo base >shared.txt; git add shared.txt; git commit -qm base; FAKE=conflict REQUIRE_MAIN=1 run
 check "merger resolves and commits a conflict before verification" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/proj/shared.txt)\" = main ] && grep -q 'claude.*--model claude-opus-5-5 --effort medium' $T/cli.log"
 setup; FAKE=verifyfail run
-check "failed verification leaves main and ticket untouched" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.set.stage' $E/stage.json)\" = verify ] && [ ! -f $E/halt ]"
+check "failed verification leaves main and ticket untouched" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.set.stage' $E/stage.json)\" = proof ] && [ ! -f $E/halt ]"
 setup; FAKE=race run; unset FAKE
 check "main that moves after the proof is merged and proved again before landing" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ -f $T/proj/race.txt ] && [ \$(wc -l <$T/prove.log) = 2 ] && jq -se 'any(.[]; .ticket == \"set\" and .outcome == \"main moved\")' $E/timeline.jsonl >/dev/null"
 setup; sed_in .claude/skills/v/verify.sh 's/\[ ! -f bad \]/[ ! -f bad ] \&\& { [ -z "${MAINFAIL:-}" ] || [ -z "$landed" ]; }/'; git add -A; git commit -qm mainfail

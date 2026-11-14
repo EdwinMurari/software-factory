@@ -46,4 +46,8 @@ After all tickets merge, the factory runs five lenses. A lens is one read-only r
 
 In each round, all five lenses review the same integration commit in parallel. One worker commits fixes for the round, then all five lenses review the new commit. `factory status` and the timeline show the stage and round. The set fails if findings remain after round 15.
 
-When all five lenses report a clean round, the factory verifies the set and lands it on local `main` in one fast-forward. It does not push, release, or deploy.
+After a clean lens round, the worker runs the full test suite and uses the project's verify skill to prove the set on a real instance. The judge then runs `interrogate` with two worker seats. Install `interrogate` and `arena` for the judge CLI before you start the run.
+
+The worker fixes every finding that `interrogate` keeps. A commit during proof sends the set back through all five lenses. A retry on the same commit reuses a passed verification.
+
+After the proof passes, the factory fast-forwards local `main`. One commit marks the tickets done and adds the rulings and interrogate reports to the ticket set. The reports include the reasons for dropped findings.

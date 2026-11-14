@@ -5,7 +5,7 @@ if [ "${BASH_VERSINFO[0]}" -lt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${
   exit 1
 fi
 # The software factory: take the ready tickets of a ticket set through build and review into one integration branch,
-# verify that branch one time, and land it on local main in one fast-forward.
+# prove that branch, and land it on local main in one fast-forward.
 #   factory run .scratch/<feature>      (run in the project's main checkout; a Syncthing copy of a Berry project runs on Berry)
 #   factory status .scratch/<feature>   exit 0: every ticket done; 1: a ticket or a set stage failed, or the set is halted; 3: work remains
 #   factory retry .scratch/<feature> <id>|set...
@@ -116,27 +116,41 @@ build_completed() {
 }
 
 # ---- agents ----
-# agent ROLE DIR LOG <<<PROMPT: one fresh agent with no sandbox or approval prompts.
-# Its final message is saved as LOG.md and its full output as LOG.log. Only this function knows CLI flags.
-agent() {
+# agent_command ROLE ARRAY: one command for factory agents and interrogate seats.
+agent_command() {
   local cli model effort
+  local -n command_args=$2
   IFS=: read -r cli model effort <<<"$1"
   case "$cli" in
-    claude) local rc=0
-      (cd "$2" && claude -p --output-format stream-json --verbose --model "$model" ${effort:+--effort "$effort"} \
-        --dangerously-skip-permissions >"$3.log" 2>&1 6>&- 7>&- 8>&-) || rc=$?
+    claude) command_args=(claude -p --output-format stream-json --verbose --model "$model"
+      ${effort:+--effort "$effort"} --dangerously-skip-permissions) ;;
+    codex) command_args=(codex exec --dangerously-bypass-approvals-and-sandbox -m "$model"
+      ${effort:+-c "model_reasoning_effort=\"$effort\""}) ;;
+    *) return 1 ;;
+  esac
+}
+
+# agent ROLE DIR LOG <<<PROMPT: save the final message in LOG.md and full output in LOG.log.
+agent() {
+  local rc=0 argv=()
+  agent_command "$1" argv || { echo "unknown agent CLI in role $1" >"$3.log"; return 1; }
+  case "${1%%:*}" in
+    claude)
+      (cd "$2" && "${argv[@]}" >"$3.log" 2>&1 6>&- 7>&- 8>&-) || rc=$?
       jq -Rr 'fromjson? | select(.type == "result") | .result // empty' "$3.log" >"$3.md" 2>/dev/null || true
       return "$rc" ;;
-    codex) codex exec --dangerously-bypass-approvals-and-sandbox -m "$model" \
-      ${effort:+-c "model_reasoning_effort=\"$effort\""} -C "$2" -o "$3.md" - >"$3.log" 2>&1 6>&- 7>&- 8>&- ;;
-    *) echo "unknown agent CLI in role $1" >"$3.log"; return 1 ;;
+    codex) "${argv[@]}" -C "$2" -o "$3.md" - >"$3.log" 2>&1 6>&- 7>&- 8>&- ;;
   esac
 }
 
 # settled ID STAGE AGENT_LOG ROUND [WORKTREE]: after a writing step the worktree is committed and passes the fast check.
 # The worktree is that of ID unless named: a ticket's merge settles in the integration worktree.
 settled() {
-  local wt="${5:-$WORK/$1}" logp="$3-check.log"
+  local wt="${5:-$WORK/$1}" logp="$3-check.log" branch_id=$1 branch
+  [ -z "${5:-}" ] || branch_id=set
+  branch="$(branch_of "$branch_id")"
+  [ "$(git -C "$wt" symbolic-ref --quiet --short HEAD)" = "$branch" ] \
+    || { fail "$1" "$2" "worker left branch $branch" "$3.log" "$4"; return 1; }
   [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$1" "$2" "uncommitted or untracked files in $wt" "$3.log" "$4"; return 1; }
   (cd "$wt" && "$VERIFY" check) >"$logp" 2>&1 6>&- 7>&- 8>&- || { fail "$1" "$2" "check failed" "$logp" "$4"; return 1; }
   [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$1" "$2" "the check left uncommitted or untracked files in $wt" "$logp" "$4"; return 1; }
@@ -397,7 +411,7 @@ ticket_job() {
     && heartbeat_alive "$id" && merge_ticket "$id"
 }
 
-# ---- set stages: merge main, verify, land ----
+# ---- set stages: merge main, lenses, proof, land ----
 # set_merge_main: bring the current main into the integration branch, so the proven commit contains it.
 set_merge_main() {
   MERGED_MAIN="$(git -C "$MAIN" rev-parse main)" || return 1
@@ -466,8 +480,22 @@ $READ_ONLY
 PROMPT
 }
 
+# Each attempt keeps its own logs and a unique name for its report at landing.
+report_dir() {
+  local root=$1 destination=$2 serial=0 sequence dir
+  while :; do
+    serial=$((serial + 1))
+    printf -v sequence '%06d' "$serial"
+    dir="$EVIDENCE/logs/$root/$sequence"
+    if [ ! -d "$dir" ] && [ ! -e "$SETDIR/$destination/$sequence.md" ]; then
+      mkdir -p "$dir" && printf '%s\n' "$dir"
+      return
+    fi
+  done
+}
+
 set_lenses() {
-  local round rc findings logs_dir sequence ruling report earlier="" rulings="" serial=0
+  local round rc findings logs_dir ruling report earlier="" rulings=""
   local LENS_FINDINGS=()
   marker_passed set lenses && return 0
   # Each round gets a new directory, including after retries and changes to HEAD.
@@ -483,13 +511,7 @@ set_lenses() {
     earlier="${earlier:+$earlier, }$ruling"
   done
   for ((round = 1; round <= MAX_ROUNDS; round++)); do
-    while :; do
-      serial=$((serial + 1))
-      printf -v sequence '%06d' "$serial"
-      logs_dir="$EVIDENCE/logs/set-lenses/$sequence"
-      if [ ! -d "$logs_dir" ] && [ ! -e "$SETDIR/rulings/$sequence.md" ]; then break; fi
-    done
-    mkdir -p "$logs_dir" || return 1
+    logs_dir="$(report_dir set-lenses rulings)" || return 1
     stage_start set lenses "$round" && lens_round "$round" "$logs_dir" "$rulings" || return 1
     rc=0
     ruling="$logs_dir/ruling.md"
@@ -517,12 +539,72 @@ set_lenses() {
   done
 }
 
-# set_verify: the verification runs one time, on the integration branch, after all tickets are merged.
-set_verify() {
-  marker_passed set verify && return 0
-  stage_start set verify || return 1
-  write_step set verify "Prove the ticket set on a real instance with the verify skill at $VERIFY_SKILL/SKILL.md, run from this worktree. Run $VERIFY test one time, in full. If anything fails, fix it, then prove it again. The spec is $SET/spec.md and the tickets are in $SET/issues. Do not deploy, release or push." || return 1
-  mark_passed set verify && stage_end set verify || return 1
+# Seat worktrees belong to proof attempts. Keep the reports and remove the seats.
+clean_proof_seats() {
+  local entry path
+  git -C "$MAIN" worktree list --porcelain -z | while IFS= read -r -d '' entry; do
+    case "$entry" in
+      "worktree $EVIDENCE/logs/set-proof/"*/seats/*)
+        path="${entry#worktree }"
+        git -C "$MAIN" worktree remove --force "$path" || return 1 ;;
+    esac
+  done
+}
+
+# Return 2 when a proof commit needs a new lens round.
+set_proof() {
+  local round=$1 dir report earlier="" file rc=0 seat_command argv=()
+  marker_passed set proof && return 0
+  stage_start set proof || return 1
+  clean_proof_seats || { fail set proof "cannot remove earlier interrogate seat worktrees"; return 1; }
+
+  if ! marker_passed set verify; then
+    write_step set proof "Prove the ticket set on a real instance with the verify skill at $VERIFY_SKILL/SKILL.md, run from this worktree. Run $VERIFY test one time, in full. If anything fails, fix it, then prove it again. The spec is $SET/spec.md and the tickets are in $SET/issues. Do not deploy, release or push." || return 1
+    mark_passed set verify || return 1
+    if ! marker_passed set lenses; then
+      stage_end set proof changed || return 1
+      return 2
+    fi
+  fi
+
+  dir="$(report_dir set-proof interrogate)" && mkdir -p "$dir/seats" || return 1
+  report="$dir/report.md"
+  agent_command "$WORKER" argv || return 1
+  if [ "${WORKER%%:*}" = codex ]; then argv+=(-); fi
+  printf -v seat_command '%q ' "${argv[@]}"
+  read_step set proof "$JUDGE" "$dir/judge" 0 <<PROMPT || rc=$?
+Read $INTERROGATE_SKILL and follow it. It uses $ARENA_SKILL.
+Scope: git diff main...HEAD. Intent: the spec $SET/spec.md and the tickets in $SET/issues. Ask no question.
+Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them: ${seat_command% }
+Put each seat's worktree under $dir/seats. Write the output to $report.
+VERDICT: CLEAN means that you keep no finding.
+PROMPT
+  [ "$rc" -ne 1 ] || return 1
+  [ -s "$report" ] && mv -- "$report" "$dir/interrogate.md" \
+    || { fail set proof "interrogate did not write a report" "$dir/judge.log"; return 1; }
+  report="$dir/interrogate.md"
+
+  if [ "$rc" -eq 0 ]; then
+    clean_proof_seats || { fail set proof "cannot remove interrogate seat worktrees"; return 1; }
+    mark_passed set proof && stage_end set proof
+    return
+  fi
+
+  stage_end set proof findings || return 1
+  if [ "$round" -eq "$MAX_ROUNDS" ]; then
+    fail set proof "findings remain after $MAX_ROUNDS proofs" "$report"
+    return 1
+  fi
+  for file in "$EVIDENCE/logs/set-proof/"*/interrogate.md; do
+    [ -f "$file" ] && [ "$file" != "$report" ] || continue
+    earlier="${earlier:+$earlier, }$file"
+  done
+  stage_start set fix "$round" || return 1
+  rc=0
+  write_step set fix "Fix every finding in $report. The ticket is $SET/issues and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "$dir/fix" || rc=$?
+  clean_proof_seats || { fail set fix "cannot remove interrogate seat worktrees" "$report" "$round"; return 1; }
+  [ "$rc" -eq 0 ] && stage_end set fix passed "$round" && return 2
+  return 1
 }
 
 # set_land IDS...: fast-forward main to the integration branch and mark IDS done in one commit.
@@ -553,13 +635,16 @@ set_land() {
       || { touch "$EVIDENCE/halt"; fail set land "the check left uncommitted or untracked files in main" "$logp-check.log"; exit 1; }
     # From here main already holds the tickets. Any failure halts the set, so nothing lands on a half-finished main.
     heartbeat_alive set || { touch "$EVIDENCE/halt"; exit 1; }
-    for source in "$EVIDENCE/logs/set-lenses/"*/ruling.md; do
+    for source in "$EVIDENCE/logs/set-lenses/"*/ruling.md "$EVIDENCE/logs/set-proof/"*/interrogate.md; do
       [ -f "$source" ] || continue
       dir="${source%/*}"
-      target="$SET/rulings/${dir##*/}.md"
-      mkdir -p "$SETDIR/rulings" && atomic "$MAIN/$target" <"$source" &&
+      case "${source##*/}" in
+        ruling.md) target="$SET/rulings/${dir##*/}.md" ;;
+        interrogate.md) target="$SET/interrogate/${dir##*/}.md" ;;
+      esac
+      mkdir -p "$MAIN/${target%/*}" && atomic "$MAIN/$target" <"$source" &&
         git -C "$MAIN" add -- "$target" >"$logp-done.log" 2>&1 \
-        || { touch "$EVIDENCE/halt"; fail set land "cannot add the ruling to the landing" "$logp-done.log"; exit 1; }
+        || { touch "$EVIDENCE/halt"; fail set land "cannot add the report to the landing" "$logp-done.log"; exit 1; }
       files+=("$target")
     done
     for id in "$@"; do
@@ -583,15 +668,18 @@ set_land() {
 # set_job: after every started ticket is merged, prove the integration branch and land it.
 # If main moves after the proof, main is merged in and the proof runs again on the new commit.
 set_job() {
-  local ids round rc
+  local ids round rc stage
   set +m  # The set job already has its own process group. Keep all lens agents in it for cleanup.
   ids="$(merged_ids)"
   for round in $(seq 1 "$MAX_ROUNDS"); do
-    set_merge_main && set_lenses && set_verify && heartbeat_alive set || return 1
-    rc=0; set_land $ids || rc=$?
+    set_merge_main && set_lenses || return 1
+    stage=proof; rc=0; set_proof "$round" || rc=$?
+    [ "$rc" -ne 2 ] || continue
+    [ "$rc" -eq 0 ] && heartbeat_alive set || return 1
+    stage=land; set_land $ids || rc=$?
     [ "$rc" -eq 2 ] || return "$rc"
   done
-  fail set land "main moved after each of $MAX_ROUNDS proofs"; return 1
+  fail set "$stage" "the commit changed after each of $MAX_ROUNDS proofs"; return 1
 }
 
 heartbeat_alive() {
@@ -601,12 +689,17 @@ heartbeat_alive() {
 
 
 # ---- preflight ----
-lens_skill_installed() {
-  local cli=$1 skill=$2
+installed_skill_file() {
+  local cli=$1 skill=$2 dir
+  local dirs=()
   case "$cli" in
-    claude) [ -f "$HOME/.claude/skills/$skill/SKILL.md" ] ;;
-    codex) [ -f "$HOME/.agents/skills/$skill/SKILL.md" ] || [ -f "${CODEX_HOME:-$HOME/.codex}/skills/$skill/SKILL.md" ] ;;
+    claude) dirs=("$HOME/.claude/skills") ;;
+    codex) dirs=("$HOME/.agents/skills" "${CODEX_HOME:-$HOME/.codex}/skills") ;;
   esac
+  for dir in "${dirs[@]}"; do
+    if [ -f "$dir/$skill/SKILL.md" ]; then printf '%s\n' "$dir/$skill/SKILL.md"; return; fi
+  done
+  return 1
 }
 
 preflight() {
@@ -641,11 +734,13 @@ preflight() {
          || die "$VERIFY_SKILL is not committed on main, so worktrees would lack it. Commit it first (or point VERIFY_SKILL at an absolute path outside the repo)" ;;
   esac
   VERIFY="$VERIFY_SKILL/verify.sh"   # relative, so it resolves inside each worktree
-  local role skill worker_cli="${WORKER%%:*}"
+  local role skill worker_cli="${WORKER%%:*}" judge_cli="${JUDGE%%:*}"
   for role in "$WORKER" "$JUDGE"; do command -v "${role%%:*}" >/dev/null || die "${role%%:*} CLI not found"; done
   for skill in "${LENS_SKILLS[@]}"; do
-    lens_skill_installed "$worker_cli" "$skill" || die "missing lens skill $skill for $worker_cli on this host"
+    installed_skill_file "$worker_cli" "$skill" >/dev/null || die "missing lens skill $skill for $worker_cli on this host"
   done
+  INTERROGATE_SKILL="$(installed_skill_file "$judge_cli" interrogate)" || die "missing interrogate skill for $judge_cli on this host"
+  ARENA_SKILL="$(installed_skill_file "$judge_cli" arena)" || die "missing arena skill used by interrogate for $judge_cli on this host"
   [ ! -f "$EVIDENCE/halt" ] || die "$FEATURE is halted after a landing failed"
 }
 
@@ -707,7 +802,7 @@ start_job() {
   else ticket_state "$1" running build 0 || return 1; ( ticket_job "$1" ) &
   fi
   JOBS[$!]=$1
-  if [ "$1" = set ]; then log "start: the ticket set's lenses, verification and landing"; else log "start: $1; worker $WORKER"; fi
+  if [ "$1" = set ]; then log "start: the ticket set's lenses, final proof and landing"; else log "start: $1; worker $WORKER"; fi
 }
 stop_job_processes() {
   local pid=$1

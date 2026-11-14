@@ -25,7 +25,7 @@ The factory follows the shape of the upstream `implement-spec` skill, as a deter
 4. A **final proof** runs the full test suite, the project's verify skill and the `interrogate` skill.
 5. The factory lands the integration branch on local `main` and marks the tickets done.
 
-Every finding gets a result: fixed, written as a new ticket, or rejected with evidence. There is no severity limit.
+Every finding gets a result: it is fixed, or the ruling records why it is wrong or out of scope. The rulings land with the set. There is no severity limit.
 
 ## User Stories
 
@@ -35,7 +35,7 @@ Every finding gets a result: fixed, written as a new ticket, or rejected with ev
 2. As the user, I want each ticket built in its own worktree from the tip of the integration branch, so that a ticket builds on the tickets that block it.
 3. As the user, I want the builder to use the `tdd` skill, so that an upstream skill owns the build and test instructions.
 4. As the user, I want the factory to give no test rules of its own to an agent, so that there is one source for each instruction.
-5. As the user, I want a builder or fixer to run only the tests that it changed, so that a fix round takes minutes.
+5. As the user, I want the full test suite kept out of the build and fix rounds, so that a fix round takes minutes.
 6. As the user, I want the project's fast check to pass after each writing step, so that broken code does not go to review.
 7. As the user, I want a ticket to be ready when the tickets that block it are merged into the integration branch, so that work follows the agreed order.
 8. As the user, I want two ready tickets to build at the same time, so that the set finishes sooner.
@@ -71,12 +71,12 @@ Every finding gets a result: fixed, written as a new ticket, or rejected with ev
 26. As the user, I want the judge model to rule on each finding of a set round, so that a finding outside the scope does not enter the branch.
 27. As the user, I want "fix" to be the default ruling, so that an important finding is not lost.
 28. As the user, I want a rejection to quote the code or the spec line that shows the finding is wrong, so that I can check each rejection.
-29. As the user, I want a defect in changed code to be fixed or disproved, and never moved to a ticket, so that a real defect does not leave the branch unfixed.
+29. As the user, I want a defect in changed code to be fixed or disproved, and never ruled out of scope, so that a real defect does not leave the branch unfixed.
 30. As the user, I want behaviour that the spec requires and the diff does not deliver to be ruled "fix", so that missing work is done.
-31. As the user, I want a finding that needs behaviour the spec does not name to become a new ticket with status `needs-triage`, so that I decide on it later.
+31. As the user, I want a finding that needs behaviour the spec does not name to be left out of the fix list with its reason, so that the branch stays in scope and I decide on it later.
 32. As the user, I want a finding that was rejected and is reported again by a later round to be ruled "fix", so that a wrong rejection corrects itself.
-33. As the user, I want the factory to stop the round when the ruling does not have exactly one entry for each finding, so that no finding is skipped.
-34. As the user, I want the status command to list each rejection with its evidence, so that I can see what was not fixed and why.
+33. As the user, I want all lenses to run again after each fix, so that a finding that a ruling skipped by mistake is reported again and then fixed.
+34. As the user, I want the rulings committed with the landing, so that I can read each finding that was not fixed and why.
 35. As the user, I want later reviewers to get the earlier rulings, so that they do not report a rejected finding without new evidence.
 
 ### Final proof
@@ -94,7 +94,7 @@ Every finding gets a result: fixed, written as a new ticket, or rejected with ev
 43. As the user, I want the whole integration branch to land on local `main` in one fast-forward, so that `main` gets a complete, proven change.
 44. As the user, I want the proof to run on a commit that contains the current `main`, so that the landed code is the proven code.
 45. As the user, I want all built tickets marked done at landing, so that ticket files stay the source of truth.
-46. As the user, I want the new `needs-triage` tickets committed at landing, so that they are in the ticket set for me.
+46. As the user, I want one landing commit to mark the tickets done and add the rulings, so that the record of the run is on `main`.
 47. As the user, I want nothing to land when a ticket or a set stage fails, so that `main` never gets a part of a set.
 
 ### Models
@@ -134,7 +134,7 @@ Every finding gets a result: fixed, written as a new ticket, or rejected with ev
 
 - The factory's prompt names the skill, the worktree, the diff and the spec source. It adds only the rules that the factory enforces: commit the work, stay in the worktree, and end a review with a verdict line.
 - The build prompt names the `tdd` skill. The words "poteto mode", the factory's own test rules and the instruction to run the full test command are removed.
-- A builder or fixer runs the tests that it changed with the project's own test tools. The fast check after each writing step stays.
+- The build and fix prompts limit the agent to the tests that it adds or changes. The fast check after each writing step stays, and the full suite runs in the final proof.
 - For an agent on the Claude CLI, the prompt gives the path of the skill file, because the pstack skills cannot be called by name.
 
 ### Lenses
@@ -147,27 +147,25 @@ Every finding gets a result: fixed, written as a new ticket, or rejected with ev
 | Performance | `performance-optimization`, used as a check of the diff against its known patterns |
 | Tests | `principle-test-behavior-not-implementation`, with the instruction to report each tautological test |
 
-- Each lens numbers its findings and ends with the verdict line, as reviews do today.
+- Each lens ends with the verdict line, as reviews do today.
 - A reviewer that changes the worktree fails the stage, as today.
 - The preflight fails when a lens skill is not installed on the host.
 
 ### Ruling
 
 - The judge gets the findings of the round, the spec, the tickets and the earlier rulings.
-- The ruling has one entry for each finding: `fix`, `ticket` or `reject`, with evidence.
-- The factory counts the entries against the findings. A mismatch fails the round.
-- The fixer gets the `fix` entries and the paths of the earlier rounds.
-- A round with no `fix` entry counts as clean.
-- A `ticket` entry becomes a ticket file with status `needs-triage` in the ticket set. The factory commits these files at landing.
-- Rejections are kept in the evidence and shown by the status command.
+- The ruling is one file with a fix list and a list of the findings that are not fixed, each with its reason.
+- The factory reads only the verdict line of the ruling. A clean verdict means that the round is clean.
+- The fixer gets the ruling and the paths of the earlier rounds.
+- The factory does not match findings to ruling entries. The safety net is the next round: all lenses run again on the full diff, and a finding that was left out and is reported again goes on the fix list.
+- At landing, the factory copies the ruling files into the ticket set and commits them. The user reads them and makes tickets for what must be done later.
 
 ### Final proof
 
 - A worker agent runs the project's full test command and proves the set with the verify skill, as the verify stage does today.
 - The judge runs the `interrogate` skill as the parent. The scope is the diff of the integration branch from `main`. The intent is the spec and the tickets.
 - The prompt names two seats on the worker model. It gives the seat command, without a sandbox. It tells the parent to start both seats in one foreground command and wait for them. A trial showed that a background start keeps the parent process open for 20 minutes after the report.
-- The prompt tells the parent to ignore the pstack models rule file.
-- Kept findings go to the fixer. Dropped findings go to the evidence.
+- Kept findings go to the fixer with no ruling. Dropped findings stay in the interrogate report, which is committed with the rulings.
 - If the proof changes the branch, the set goes back to the lenses.
 
 ### Roles
@@ -186,6 +184,80 @@ Every finding gets a result: fixed, written as a new ticket, or rejected with ev
 
 - The stage snapshot and the timeline keep their shape. The set stages use one fixed entry beside the ticket entries.
 - Stage markers stay bound to a commit, so a rerun repeats only the stages that the branch has outgrown.
+
+## Prompts
+
+The prompts stay small. A prompt names the upstream skill and the inputs, and the skill owns the method. The factory adds a line of its own only for something that it must check, or that no skill covers. The ruling is the only prompt with rules of its own.
+
+Words in angle brackets are filled by the factory. `<earlier>` and `<rulings>` are paths of the earlier rounds of the same loop.
+
+**Lines that the factory adds**
+
+- To each agent that writes: `Work only in this worktree, on branch <branch>. Commit your work and make <check> pass. Do not push, touch main or other worktrees, or edit a ticket's Status line.` This is the rule of today.
+- To each build and fix: `Run only the tests that you add or change. The full test suite runs in a later stage.`
+- To each review and ruling: `Change no file. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS.` This is the rule of today.
+
+**Prompt bodies**
+
+| Agent | Body |
+| --- | --- |
+| Build | `Use the tdd skill to build the ticket <ticket>. The spec is <spec>. The agreed seams are in the spec's testing decisions. Ask no question.` |
+| Ticket review | `Use the code-review skill on git diff <integration>...HEAD. The spec source is the ticket <ticket>.` |
+| Ticket fix | `Fix every finding in <findings>. The ticket is <ticket> and the spec is <spec>. Earlier rounds: <earlier>. A finding that came back was not fixed at its cause: fix the cause.` |
+| Set fix | `Fix every finding in the ## Fix section of <ruling>. The findings are in <reports of this round>. The tickets are in <issues folder> and the spec is <spec>. Earlier rounds: <earlier>. A finding that came back was not fixed at its cause: fix the cause.` |
+| Proof fix | `Fix every finding in the Findings section of <report>. The tickets are in <issues folder> and the spec is <spec>. Earlier rounds: <earlier>. A finding that came back was not fixed at its cause: fix the cause.` |
+| Merge conflict | The text of today. |
+| Lens | `Use the <skill> skill to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. The spec is <spec> and the tickets are in <tickets>. Earlier rulings: <rulings>.` |
+| Test lens, added line | `Review the tests in the diff. No tautological test.` |
+| Performance lens, added line | `Do not measure or optimise. Check the diff against the patterns that the skill lists.` |
+| Proof | `Prove the ticket set on a real instance with the verify skill at <verify skill file>, run from this worktree. Run <test> one time, in full. If anything fails, fix it, then prove it again. The spec is <spec> and the tickets are in <tickets>. Do not deploy, release or push.` |
+
+- For the ticket fix, `<findings>` is the review files. The set fix names the ruling and the lens reports with findings from the current round. Earlier rounds list the prior reports with findings and their rulings. The set fix and the proof fix say “The tickets are in” and give the issues folder.
+- `<test>` is the project's full test command. The proof gets the line for an agent that writes, and not the line for a build or fix.
+
+**Ruling**
+
+```text
+Rule on every finding in <findings> for the change git diff main...HEAD. The spec is <spec> and the tickets are in <tickets>. Earlier rulings: <rulings>. Read the code before you rule.
+The default is to fix. Leave a finding out of the fix list only for one of these reasons, and give the reason:
+- Wrong: quote the code line or the spec line that disproves it.
+- Out of scope: it asks for behaviour that the spec and the tickets do not name.
+A defect in changed code is always in scope. So is behaviour that the spec requires and the diff does not deliver.
+A finding that an earlier ruling left out and that a reviewer reports again goes on the fix list.
+Write "## Fix" with the findings to fix, then "## Not fixed" with each other finding and its reason.
+VERDICT: CLEAN means that the fix list is empty.
+```
+
+**Interrogate**
+
+```text
+Read <interrogate skill file> and follow it. It uses <arena skill file>.
+Scope: git diff main...HEAD. Intent: the spec <spec> and the tickets in <tickets>. Ask no question.
+Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them. The command for one seat is: <seat command> -C <seat worktree> -o <seat report> - < <seat prompt>
+Put each seat's worktree, prompt and report under <seat folder>. Write the output to <report>.
+VERDICT: CLEAN means that you keep no finding.
+Change no file in this worktree. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS.
+```
+
+- `<seat command>` is the worker role's command line, as the factory builds it for other worker agents.
+- For a Claude worker, tell the parent to run each command from its seat worktree and use `<seat command> < <seat prompt> > <seat log>`. The parent fills the seat placeholders for each invocation.
+- `<seat folder>` is in the work folder outside the project checkout. The factory removes the seat worktrees and their attempt folder after the fix.
+
+**Why each added line exists**
+
+Each line that is not a pointer covers a gap that the retro or a trial showed.
+
+| Line | Gap |
+| --- | --- |
+| "The agreed seams are in the spec. Ask no question." | The `tdd` skill tells the agent to confirm the seams with the user. A headless agent has no user. |
+| "Run only the tests that you add or change." | A fix round with the full suite took 25 to 75 minutes. |
+| "A finding that came back was not fixed at its cause." | One finding came back as a P1 in three rounds in sequence. |
+| "Report on the code that the diff changes and on behaviour that the spec requires." | A trial proved a required behaviour that was missing in code outside the diff. |
+| "Do not measure or optimise." | The performance skill is a workflow that starts with a measurement. |
+| "Start both seats in one foreground command." | A background start kept the parent open for 20 minutes after its report. |
+| "Ignore every pstack models rule file." | Without this line, the skill's default seats are Opus and Grok. |
+| "End your final message with exactly one line" in interrogate | The parent otherwise ends with the skill's own output. |
+| "The findings are in <reports of this round>." | The ruling does not hold the file, line and evidence. |
 
 ## Testing Decisions
 

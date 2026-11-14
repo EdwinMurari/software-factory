@@ -39,6 +39,7 @@ done
 p="$(cat)"
 cd "$dir" || exit 1
 case "$p" in
+  "Rule on every finding"*) kind=ruling ;;
   *"to review git diff main...HEAD"*) kind=lens ;;
   *"VERDICT:"*) kind=review ;;
   *"Fix every finding"*) kind=fix ;;
@@ -48,6 +49,15 @@ case "$p" in
 esac
 [ "$kind" = lens ] || printf '%s\n' "$p" >>"$FAKE_STATE/prompt-${PWD##*/}-$kind"
 result="$(run_fake() {
+  if [ "$kind" = ruling ]; then
+    case "${RULING:-FINDINGS}" in
+      CLEAN) printf '## Fix\n\n## Not fixed\n\nFinding disproved by the spec.\nVERDICT: CLEAN\n' ;;
+      FINDINGS) printf '## Fix\n\nFix the reported issue.\n\n## Not fixed\n\nVERDICT: FINDINGS\n' ;;
+      NOVERDICT) printf '## Fix\n\n## Not fixed\n\nMissing verdict.\n' ;;
+      EDIT) touch stray; printf '## Fix\n\n## Not fixed\n\nVERDICT: CLEAN\n' ;;
+    esac
+    return
+  fi
   if [ "$kind" = review ] || [ "$kind" = lens ]; then
     case "$kind:$p" in
       lens:*"code-review"*) skill=scope ;;
@@ -405,6 +415,7 @@ echo "== ticket review loop"
 M=gpt-6.1-sol
 setup; RV="review/$M/1=FINDINGS review/$M/2=FINDINGS" run
 check "one loop passes after two fixes and the ticket lands" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Fix$') = 2 ]"
+check "ticket review findings never go to the judge" '[ ! -e "$T/prompt-01-ruling" ] && [ ! -e "$T/prompt-02-ruling" ] && ! grep -q "^claude " "$T/cli.log"'
 check "timeline shows only the code review before merge" "[ \"\$(jq -rs 'map(select(.ticket == \"01\" and .outcome != \"started\") | .stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'build:0:passed review:1:findings review:2:findings review:3:clean merge:0:passed' ] && [ \"\$(jq -rs 'map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'lenses:clean verify:passed land:passed' ]"
 check "snapshot showed the loop and round while reviewing" "[ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $T/snap-review-1-$M)\" = runningreview1 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-review-2-$M)\" = review2 ]"
 check "the fixer gets the current review and each earlier round" "grep -qF 'Fix every finding in $E/logs/01-review-r1-1.md.' $T/prompt-01-fix && grep -qF 'Fix every finding in $E/logs/01-review-r2-1.md. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: $E/logs/01-review-r1-1.md.' $T/prompt-01-fix"
@@ -455,15 +466,73 @@ check "each lens gets the specified skill and the full-set prompt" '
     grep -qFx "Do not measure or optimise. Check the diff against the patterns that the skill lists." "$T/prompt-feat-performance"
 '
 
-setup; RV="feat-scope/$M/1=FINDINGS feat-tests/$M/1=FINDINGS feat-defects/$M/2=FINDINGS" run
-check "one fixer gets all findings and earlier rounds before every lens reviews the fix" '
+echo "== set rulings"
+setup; RULING=CLEAN RV="feat-scope/$M/1=FINDINGS feat-tests/$M/1=FINDINGS" run
+check "one judge can rule a finding round clean and record it in the landing commit" '
   [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
-    [ "$(grep -c "^Fix every finding" "$T/prompt-set-fix")" = 2 ] &&
-    grep -qE "^Fix every finding in .*r1-code-review.md, .*r1-principle-test-behavior-not-implementation.md" "$T/prompt-set-fix" &&
-    grep -qE "^Fix every finding in .*r2-thermo-nuclear-review.md.*Earlier rounds: .*r1-code-review.md, .*r1-principle-test-behavior-not-implementation.md" "$T/prompt-set-fix" &&
-    [ "$(sort -u "$T/head-feat-scope" | wc -l)" -eq 3 ] &&
-    (for skill in defects quality performance tests; do cmp -s "$T/head-feat-scope" "$T/head-feat-$skill" || exit 1; done)
+    [ "$(grep -c "^Rule on every finding" "$T/prompt-set-ruling")" -eq 1 ] &&
+    grep -q "^claude .*--model claude-opus-5-5.*--effort medium" "$T/cli.log" &&
+    [ ! -e "$T/prompt-set-fix" ] && [ "$(wc -l <"$T/head-feat-scope")" -eq 1 ] &&
+    [ -s "$T/prove.log" ] &&
+    git -C "$T/proj" diff-tree --no-commit-id --name-only -r main | grep -q "$S/rulings/.*\.md$" &&
+    git -C "$T/proj" diff-tree --no-commit-id --name-only -r main | grep -qx "$S/issues/01-t.md" &&
+    grep -rFxq "Finding disproved by the spec." "$T/proj/$S/rulings"
 '
+check "the ruling prompt gives the judge every finding and the exact ruling instructions" '
+  prompt="$T/prompt-set-ruling" &&
+    grep -qE "^Rule on every finding in .*/r1-code-review.md, .*/r1-principle-test-behavior-not-implementation.md for the change git diff main\.\.\.HEAD\. The spec is $S/spec.md and the tickets are in $S/issues\. Earlier rulings: none\. Read the code before you rule\.$" "$prompt" &&
+    grep -qFx "The default is to fix. Leave a finding out of the fix list only for one of these reasons, and give the reason:" "$prompt" &&
+    grep -qFx -- "- Wrong: quote the code line or the spec line that disproves it." "$prompt" &&
+    grep -qFx -- "- Out of scope: it asks for behaviour that the spec and the tickets do not name." "$prompt" &&
+    grep -qFx "A defect in changed code is always in scope. So is behaviour that the spec requires and the diff does not deliver." "$prompt" &&
+    grep -qFx "A finding that an earlier ruling left out and that a reviewer reports again goes on the fix list." "$prompt" &&
+    grep -qFx "Write \"## Fix\" with the findings to fix, then \"## Not fixed\" with each other finding and its reason." "$prompt" &&
+    grep -qFx "VERDICT: CLEAN means that the fix list is empty." "$prompt" &&
+    grep -qFx "Change no file. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS." "$prompt"
+'
+
+for action in NOVERDICT EDIT; do
+  setup; RULING="$action" RV="feat-tests/$M/1=FINDINGS" run
+  status="$(cd "$T/proj" && "${F[@]}" status "$S")"; status_rc=$?
+  check "a judge that returns $action stops the set before a fix or landing" '
+    [ "$rc" -ne 0 ] && [ "$status_rc" -eq 1 ] &&
+      [ "$(st 01)$(st 02)" = ready-for-agentready-for-agent ] &&
+      [ "$(git -C "$T/proj" rev-list --count main)" -eq 1 ] &&
+      [ ! -e "$T/prompt-set-fix" ] && [ ! -e "$T/prove.log" ] &&
+      grep -q "^set: failed at lenses, round 1:" <<<"$status"
+  '
+done
+
+setup; RV="feat-scope/$M/1=FINDINGS feat-tests/$M/1=FINDINGS feat-defects/$M/2=FINDINGS" run
+check "the fixer receives the ruling and earlier rounds, and every lens reviews each fix" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
+    [ "$(grep -c "^Fix every finding" "$T/prompt-set-fix")" -eq 2 ] &&
+    [ "$(grep -c "^Rule on every finding" "$T/prompt-set-ruling")" -eq 2 ] &&
+    first="$(sed -n "1s/^Fix every finding in \(.*\/ruling\.md\)\. The ticket is .* Earlier rounds: none\..*/\1/p" "$T/prompt-set-fix")" &&
+    [ -f "$first" ] &&
+    grep -qE "^Fix every finding in .*/ruling.md.*Earlier rounds: .*/r1-code-review.md, .*/r1-principle-test-behavior-not-implementation.md, .*" "$T/prompt-set-fix" &&
+    grep -qF "Earlier rulings: $first." "$T/prompt-set-ruling" &&
+    [ "$(sort -u "$T/head-feat-scope" | wc -l)" -eq 3 ] &&
+    (for skill in scope defects quality performance tests; do
+      cmp -s "$T/head-feat-scope" "$T/head-feat-$skill" &&
+        grep -qF "Earlier rulings: $first." "$T/prompt-feat-$skill" || exit 1
+    done)
+'
+
+setup; FAKE=verifyfail RULING=CLEAN RV="feat-tests/$M/1=FINDINGS" run
+check "proof failure holds rulings off main" '
+  [ "$rc" -ne 0 ] && [ ! -e "$T/proj/$S/rulings" ] && [ "$(st 01)$(st 02)" = ready-for-agentready-for-agent ]
+'
+(cd "$T/proj" && "${F[@]}" retry "$S" set)
+git -C "$T/proj" commit --allow-empty -qm "Advance main before retry"
+RULING=CLEAN RV="feat-tests/$M/2=FINDINGS" run
+check "a retry on a different commit preserves earlier ruling text for reviewers and landing" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
+    [ "$(grep -c "^Rule on every finding" "$T/prompt-set-ruling")" -eq 2 ] &&
+    grep -qE "Earlier rulings: .*/ruling.md\." "$T/prompt-feat-tests" &&
+    [ "$(git -C "$T/proj" diff-tree --no-commit-id --name-only -r main | grep -c "^$S/rulings/.*\.md$")" -eq 2 ]
+'
+
 for action in NOVERDICT EDIT SWITCH; do
   setup; RV="feat-tests/$M/1=$action" run
   status="$(cd "$T/proj" && "${F[@]}" status "$S")"; status_rc=$?

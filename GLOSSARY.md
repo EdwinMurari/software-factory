@@ -36,15 +36,17 @@ All five lenses review the same integration commit in parallel. If they find def
 The model role that builds, reviews and fixes tickets and verifies the set.
 
 **Judge**:
-The model role that resolves merge conflicts.
-_Avoid_: Repair loop
+The model role that resolves merge conflicts and rules on set findings.
+
+**Ruling**:
+The judge's record of which findings from a lens round need a fix. It gives a reason for each finding it leaves out. The landing commit saves the rulings with the ticket set.
 
 **Integration branch**:
 The one branch, `integration/<feature>`, that collects the tickets of a run. Each ticket branch starts from it, and each finished ticket merges into it after the fast check passes. A dependent ticket starts after its blocker merges, so it contains the blocker's commits. A rerun reuses the branch.
 _Avoid_: Staging branch, release branch
 
 **Landing**:
-Bringing the whole integration branch onto local `main`, after every ticket has merged: merge `main` in, pass the lenses, verify, fast-forward `main`, then mark all merged tickets done in one commit. If `main` moves after verification, the factory merges it, runs the lenses, and verifies again. Nothing lands when a ticket fails. Only one set lands at a time.
+Bringing the whole integration branch onto local `main`, after every ticket has merged: merge `main` in, pass the lenses, verify, fast-forward `main`, then mark all merged tickets done and save the rulings in one commit. If `main` moves after verification, the factory merges it, runs the lenses, and verifies again. Nothing lands when a ticket fails. Only one set lands at a time.
 _Avoid_: Delivery, integration, merge
 
 **Verification**:

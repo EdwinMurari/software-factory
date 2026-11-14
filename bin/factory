@@ -11,7 +11,7 @@ fi
 #   factory retry .scratch/<feature> <id>|set...
 # Upstream skills own every agent instruction. This script only picks the skill, the worktree and what counts as done.
 # Each ticket passes one code-review loop before it merges.
-# The worker builds, reviews and fixes. The judge resolves merge conflicts. Both use cli:model[:effort].
+# The worker builds, reviews and fixes. The judge resolves merge conflicts and rules on lens findings. Both use cli:model[:effort].
 set -euo pipefail
 
 # Outside Syncthing, so worktrees never sync between hosts.
@@ -409,7 +409,7 @@ set_merge_main() {
 
 # An entire round reads the same worktree. Collect all exits before checking its state or parsing verdicts.
 lens_round() {
-  local round=$1 logs_dir=$2 wt="$WORK/set" head ref logp skill extra i rc failed_log=""
+  local round=$1 logs_dir=$2 rulings=$3 wt="$WORK/set" head ref logp skill extra i rc failed_log=""
   local pids=() logs=()
   head="$(git -C "$wt" rev-parse HEAD)" || return 1
   ref="$(git -C "$wt" symbolic-ref -q HEAD)" || return 1
@@ -421,7 +421,7 @@ lens_round() {
       principle-test-behavior-not-implementation) extra=$'\nReview the tests in the diff. No tautological test.' ;;
     esac
     agent "$WORKER" "$wt" "$logp" <<PROMPT &
-Use $(skill_ref "$WORKER" "$skill") to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. The spec is $SET/spec.md and the tickets are in $SET/issues. Earlier rulings: none.$extra
+Use $(skill_ref "$WORKER" "$skill") to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. The spec is $SET/spec.md and the tickets are in $SET/issues. Earlier rulings: ${rulings:-none}.$extra
 $READ_ONLY
 PROMPT
     pids+=("$!")
@@ -450,28 +450,70 @@ PROMPT
   done
 }
 
+# The judge rules on this round. Only the verdict determines whether the factory starts a fix.
+rule_on_findings() {
+  local findings=$1 earlier=$2 logp=$3 round=$4
+  read_step set lenses "$JUDGE" "$logp" "$round" <<PROMPT
+Rule on every finding in $findings for the change git diff main...HEAD. The spec is $SET/spec.md and the tickets are in $SET/issues. Earlier rulings: ${earlier:-none}. Read the code before you rule.
+The default is to fix. Leave a finding out of the fix list only for one of these reasons, and give the reason:
+- Wrong: quote the code line or the spec line that disproves it.
+- Out of scope: it asks for behaviour that the spec and the tickets do not name.
+A defect in changed code is always in scope. So is behaviour that the spec requires and the diff does not deliver.
+A finding that an earlier ruling left out and that a reviewer reports again goes on the fix list.
+Write "## Fix" with the findings to fix, then "## Not fixed" with each other finding and its reason.
+VERDICT: CLEAN means that the fix list is empty.
+$READ_ONLY
+PROMPT
+}
+
 set_lenses() {
-  local round earlier="" findings logs_dir
+  local round rc findings logs_dir sequence ruling report earlier="" rulings="" serial=0
   local LENS_FINDINGS=()
   marker_passed set lenses && return 0
-  logs_dir="$(mktemp -d "$EVIDENCE/logs/set-lenses.XXXXXX")" || return 1
+  # Each round gets a new directory, including after retries and changes to HEAD.
+  # Only promoted ruling files become inputs or land with the ticket set.
+  for ruling in "$EVIDENCE/logs/set-lenses/"*/ruling.md; do
+    [ -f "$ruling" ] || continue
+    rulings="${rulings:+$rulings, }$ruling"
+    for report in "${ruling%/*}"/r*-*.md; do
+      rc=0; verdict "$report" || rc=$?
+      [ "$rc" -eq 2 ] || continue
+      earlier="${earlier:+$earlier, }$report"
+    done
+    earlier="${earlier:+$earlier, }$ruling"
+  done
   for ((round = 1; round <= MAX_ROUNDS; round++)); do
-    stage_start set lenses "$round" && lens_round "$round" "$logs_dir" || return 1
-    if [ "${#LENS_FINDINGS[@]}" -eq 0 ]; then
+    while :; do
+      serial=$((serial + 1))
+      printf -v sequence '%06d' "$serial"
+      logs_dir="$EVIDENCE/logs/set-lenses/$sequence"
+      if [ ! -d "$logs_dir" ] && [ ! -e "$SETDIR/rulings/$sequence.md" ]; then break; fi
+    done
+    mkdir -p "$logs_dir" || return 1
+    stage_start set lenses "$round" && lens_round "$round" "$logs_dir" "$rulings" || return 1
+    rc=0
+    ruling="$logs_dir/ruling.md"
+    if [ "${#LENS_FINDINGS[@]}" -gt 0 ]; then
+      printf -v findings '%s, ' "${LENS_FINDINGS[@]}"
+      rule_on_findings "${findings%, }" "$rulings" "$logs_dir/judge" "$round" || rc=$?
+      [ "$rc" -ne 1 ] || return 1
+      atomic "$ruling" <"$logs_dir/judge.md" \
+        || { fail set lenses "cannot record the ruling" "$logs_dir/judge.md" "$round"; return 1; }
+    fi
+    if [ "$rc" -eq 0 ]; then
       stage_end set lenses clean "$round" && mark_passed set lenses
       return
     fi
     stage_end set lenses findings "$round" || return 1
-    printf -v findings '%s, ' "${LENS_FINDINGS[@]}"
-    findings="${findings%, }"
     if [ "$round" -eq "$MAX_ROUNDS" ]; then
-      fail set lenses "findings remain after $MAX_ROUNDS rounds" "${LENS_FINDINGS[0]}" "$round"
+      fail set lenses "findings remain after $MAX_ROUNDS rounds" "$ruling" "$round"
       return 1
     fi
     stage_start set fix "$round" || return 1
-    write_step set fix "Fix every finding in $findings. The ticket is $SET/issues and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "$logs_dir/r$round-fix" || return 1
+    write_step set fix "Fix every finding in $ruling. The ticket is $SET/issues and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "$logs_dir/fix" || return 1
     stage_end set fix passed "$round" || return 1
-    earlier="${earlier:+$earlier, }$findings"
+    rulings="${rulings:+$rulings, }$ruling"
+    earlier="${earlier:+$earlier, }${findings%, }, $ruling"
   done
 }
 
@@ -486,7 +528,7 @@ set_verify() {
 # set_land IDS...: fast-forward main to the integration branch and mark IDS done in one commit.
 # Returns 2 when main moved after the proof: the caller merges main and proves again.
 set_land() {
-  local current state logp="$EVIDENCE/logs/set-land" rc=0 id f out files=()
+  local current state logp="$EVIDENCE/logs/set-land" rc=0 id f out source dir target files=()
   stage_start set land || return 1
   (
     flock -xn 6 || { fail set land "main checkout is busy"; exit 1; }
@@ -511,6 +553,15 @@ set_land() {
       || { touch "$EVIDENCE/halt"; fail set land "the check left uncommitted or untracked files in main" "$logp-check.log"; exit 1; }
     # From here main already holds the tickets. Any failure halts the set, so nothing lands on a half-finished main.
     heartbeat_alive set || { touch "$EVIDENCE/halt"; exit 1; }
+    for source in "$EVIDENCE/logs/set-lenses/"*/ruling.md; do
+      [ -f "$source" ] || continue
+      dir="${source%/*}"
+      target="$SET/rulings/${dir##*/}.md"
+      mkdir -p "$SETDIR/rulings" && atomic "$MAIN/$target" <"$source" &&
+        git -C "$MAIN" add -- "$target" >"$logp-done.log" 2>&1 \
+        || { touch "$EVIDENCE/halt"; fail set land "cannot add the ruling to the landing" "$logp-done.log"; exit 1; }
+      files+=("$target")
+    done
     for id in "$@"; do
       f="$(file_of "$id")"; files+=("$(rel_file "$id")")
       # Only the first Status line: a later one may be an example inside a code block.
@@ -828,7 +879,7 @@ usage: factory run|status <ticket-set>
        factory retry <ticket-set> <id>|set...
 
 Each ticket passes one code-review loop before it merges.
-Override the two roles with WORKER (builds, reviews and fixes) or JUDGE (resolves merge conflicts).
+Override the two roles with WORKER (builds, reviews and fixes) or JUDGE (resolves conflicts and rules on lens findings).
 Use cli:model[:effort] for each role.
 USAGE
      exit 2 ;;

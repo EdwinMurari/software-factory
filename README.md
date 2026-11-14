@@ -38,7 +38,7 @@ Use the viewer to follow the run, or use `factory status` in the terminal. After
 factory retry .scratch/<feature> <id>|set...
 ```
 
-The worker builds each ticket with `tdd`, then runs a `code-review` loop against its ticket file. The factory stops after 15 rounds if findings remain. After a clean review, the factory merges the ticket into the integration branch. The judge resolves merge conflicts.
+The worker builds each ticket with `tdd`, then runs a `code-review` loop against its ticket file. The factory stops after 15 rounds if findings remain. After a clean review, the factory merges the ticket into the integration branch. The judge resolves merge conflicts and rules on set findings.
 
 Use `WORKER` and `JUDGE` to override the role defaults when you start the factory. Both use `cli:model[:effort]`. The worker defaults to `codex:gpt-6.1-sol:medium`. The judge defaults to `claude:claude-opus-5-5:medium`. A Claude worker reads its skills from `~/.claude/skills/<skill>/SKILL.md`.
 

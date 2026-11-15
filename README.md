@@ -47,16 +47,25 @@ Use the viewer to follow the run, or use `factory status` in the terminal. After
 factory retry .scratch/<feature> <id>|set...
 ```
 
-The worker builds each ticket with `tdd`, then runs a `code-review` loop against its ticket file. The factory stops after 15 rounds if findings remain. After a clean review, the factory merges the ticket into the integration branch. The judge resolves merge conflicts and rules on set findings.
+The builder builds each ticket with `tdd`. The reviewer then runs a `code-review` loop against the ticket file, and the builder fixes each finding. The factory stops after 15 rounds if findings remain. After a clean review, the factory merges the ticket into the integration branch. The builder resolves merge conflicts and runs only the tests for the conflicted files. The judge rules on set findings.
 
-Use `WORKER` and `JUDGE` to override the role defaults when you start the factory. Both use `cli:model[:effort]`. The worker defaults to `codex:gpt-6.1-sol:medium`. The judge defaults to `claude:claude-opus-5-5:medium`. A Claude worker reads its skills from `~/.claude/skills/<skill>/SKILL.md`.
+The factory has four roles. Each role is `cli:model[:effort]`. Set the environment variable to override a default when you start the factory.
 
-After all tickets merge, the factory runs five lenses. A lens is one read-only review of `git diff main...HEAD` using a specific skill. The five skills are `code-review`, `thermo-nuclear-review`, `thermo-nuclear-code-quality-review`, `performance-optimization`, and `principle-test-behavior-not-implementation`. Install each skill for the worker CLI before you start a run.
+| Role | Work | Default |
+| --- | --- | --- |
+| `BUILDER` | Builds, fixes, the proof and merge conflicts | `claude:claude-opus-5-5:medium` |
+| `REVIEWER` | Ticket reviews, four lenses and the interrogate seats | `codex:gpt-6.1-sol:high` |
+| `DESIGN_REVIEWER` | The `thermo-nuclear-code-quality-review` lens | `claude:claude-opus-5-5:high` |
+| `JUDGE` | Lens rulings and the interrogate parent | `claude:claude-opus-5-5:medium` |
 
-In each round, all five lenses review the same integration commit in parallel. When they report findings, the judge writes a ruling with a fix list and a reason for each finding it leaves out. One worker fixes the list, then all five lenses review the new commit. `factory status` and the timeline show the stage and round. The set fails if findings remain after round 15.
+Reviews run at high effort because a missed finding costs a later round. A Claude role reads its skills from `~/.claude/skills/<skill>/SKILL.md`.
 
-When a round has no findings to fix, the worker runs the full test suite and uses the project's verify skill to prove the set on a real instance. The judge then runs `interrogate` with two worker seats. Install `interrogate` and `arena` for the judge CLI before you start the run.
+After all tickets merge, the factory runs five lenses. A lens is one read-only review of `git diff main...HEAD` using a specific skill. The five skills are `code-review`, `thermo-nuclear-review`, `thermo-nuclear-code-quality-review`, `performance-optimization`, and `principle-test-behavior-not-implementation`. Install each skill for the CLI of the role that runs it before you start a run. The preflight stops the run if a skill is missing.
 
-The worker fixes every finding that `interrogate` keeps. A commit during proof sends the set back through all five lenses. A retry on the same commit reuses a passed verification.
+In each round, all five lenses review the same integration commit in parallel. When they report findings, the judge writes a ruling with a fix list and a reason for each finding it leaves out. The builder fixes the list, then all five lenses review the new commit. `factory status` and the timeline show the stage and round. The round number is the number of the lens folder under `logs/set-lenses/`, so it keeps counting across proofs and restarts. The set fails if findings remain after 15 rounds in one lens stage.
+
+When a round has no findings to fix, the builder runs the full test suite and uses the project's verify skill to prove the set on a real instance. The judge then runs `interrogate` with two reviewer seats. Install `interrogate` and `arena` for the judge CLI before you start the run.
+
+The builder fixes every finding that `interrogate` keeps. A proof commit that changes code sends the set back through all five lenses. A commit that changes only `.scratch/`, such as proof evidence, keeps the passed stages. A retry on the same commit reuses a passed verification.
 
 After the proof passes, the factory fast-forwards local `main`. One commit marks the tickets done and adds the rulings and interrogate reports to the ticket set. The reports include the reasons for dropped findings.

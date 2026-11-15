@@ -52,7 +52,7 @@ Every finding gets a result: it is fixed, or the ruling records why it is wrong 
 ### Merging tickets
 
 15. As the user, I want the factory to merge a clean ticket into the integration branch, so that later tickets build on it.
-16. As the user, I want the judge model to resolve a merge conflict, so that the run continues without me.
+16. As the user, I want the builder model to resolve a merge conflict and run only the tests for the conflicted files, so that the run continues without me.
 17. As the user, I want the fast check to pass on the integration branch after each merge, so that the branch stays sound.
 18. As the user, I want only one ticket to merge at a time, so that merges do not race.
 
@@ -84,7 +84,7 @@ Every finding gets a result: it is fixed, or the ruling records why it is wrong 
 36. As the user, I want the full test suite to run one time, on the clean integration branch, so that the slow suite does not run in each fix round.
 37. As the user, I want the project's verify skill to prove the ticket set on a real instance, so that the set works before it lands.
 38. As the user, I want the `interrogate` skill to try to break the change, so that defects are proven by a run.
-39. As the user, I want the interrogate seats to run on the worker model with the same access as other factory agents, so that they can run all tests.
+39. As the user, I want the interrogate seats to run on the reviewer model with the same access as other factory agents, so that they can run all tests.
 40. As the user, I want a finding that `interrogate` keeps to go directly to the fixer, so that a proven defect cannot be rejected.
 41. As the user, I want the findings that `interrogate` drops to be listed with their reasons, so that I can check them.
 42. As the user, I want a code change in the final proof to send the set back to the lenses, so that no unreviewed code lands.
@@ -99,8 +99,8 @@ Every finding gets a result: it is fixed, or the ruling records why it is wrong 
 
 ### Models
 
-48. As the user, I want one worker role for builds, fixes, reviews and interrogate seats, with `gpt-6.1-sol` at medium effort as the default, so that most work uses that model.
-49. As the user, I want one judge role for merge conflicts, rulings and the interrogate parent, with Opus at medium effort as the default, so that Opus use stays small.
+48. As the user, I want a builder role for builds, fixes, the proof and merge conflicts, with Opus at medium effort as the default, and a reviewer role for ticket reviews, four lenses and the interrogate seats, with `gpt-6.1-sol` at high effort as the default, so that each model does the work it is best at.
+49. As the user, I want a design reviewer role for the code quality lens, with Opus at high effort as the default, and a judge role for rulings and the interrogate parent, with Opus at medium effort as the default, so that design judgment uses Opus.
 50. As the user, I want to override each role with an environment variable, so that I can change models without an edit.
 
 ### Limits and recovery
@@ -162,16 +162,18 @@ Every finding gets a result: it is fixed, or the ruling records why it is wrong 
 
 ### Final proof
 
-- A worker agent runs the project's full test command and proves the set with the verify skill, as the verify stage does today.
+- The builder runs the project's full test command and proves the set with the verify skill, as the verify stage does today.
 - The judge runs the `interrogate` skill as the parent. The scope is the diff of the integration branch from `main`. The intent is the spec and the tickets.
-- The prompt names two seats on the worker model. It gives the seat command, without a sandbox. It tells the parent to start both seats in one foreground command and wait for them. A trial showed that a background start keeps the parent process open for 20 minutes after the report.
+- The prompt names two seats on the reviewer model. It gives the seat command, without a sandbox. It tells the parent to start both seats in one foreground command and wait for them. A trial showed that a background start keeps the parent process open for 20 minutes after the report.
 - Kept findings go to the fixer with no ruling. Dropped findings stay in the interrogate report, which is committed with the rulings.
 - If the proof changes the branch, the set goes back to the lenses.
 
 ### Roles
 
-- Two roles replace the three roles of today: a worker and a judge. The list of reviewers is removed, because the lenses replace it.
-- Defaults: worker `codex:gpt-6.1-sol:medium`, judge `claude:claude-opus-5-5:medium`.
+- Four roles: builder, reviewer, design reviewer and judge. The list of reviewers is removed, because the lenses replace it.
+- Defaults: builder `claude:claude-opus-5-5:medium`, reviewer `codex:gpt-6.1-sol:high`, design reviewer `claude:claude-opus-5-5:high`, judge `claude:claude-opus-5-5:medium`.
+- A stage marker stays passed when later commits change only `.scratch/`.
+- The lens round number is the serial of its folder under `logs/set-lenses/`.
 
 ### Memory cap
 
@@ -239,8 +241,8 @@ VERDICT: CLEAN means that you keep no finding.
 Change no file in this worktree. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS.
 ```
 
-- `<seat command>` is the worker role's command line, as the factory builds it for other worker agents.
-- For a Claude worker, tell the parent to run each command from its seat worktree and use `<seat command> < <seat prompt> > <seat log>`. The parent fills the seat placeholders for each invocation.
+- `<seat command>` is the reviewer role's command line, as the factory builds it for other reviewer agents.
+- For a Claude reviewer, tell the parent to run each command from its seat worktree and use `<seat command> < <seat prompt> > <seat log>`. The parent fills the seat placeholders for each invocation.
 - `<seat folder>` is in the work folder outside the project checkout. The factory removes the seat worktrees and their attempt folder after the fix.
 
 **Why each added line exists**

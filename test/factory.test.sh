@@ -191,6 +191,10 @@ result="$(run_fake() {
         git add proof-worker.txt && git commit -qm 'Detached proof' || exit 1
       "$verify" test || exit 1
     fi
+    if [ "${VERIFY_FIX:-}" = scratch ] && [ ! -f .scratch/feat/evidence/proof.txt ]; then
+      mkdir -p .scratch/feat/evidence && echo proved >.scratch/feat/evidence/proof.txt &&
+        git add .scratch/feat/evidence && git commit -qm 'Proof evidence' || exit 1
+    fi
     if [ "${VERIFY_FIX:-}" = 1 ] && [ ! -f proof-worker.txt ]; then
       echo verified >proof-worker.txt && git add proof-worker.txt && git commit -qm 'Fix during verification' || exit 1
       "$verify" test || exit 1
@@ -258,7 +262,7 @@ st() { grep -m1 Status "$T/proj/.scratch/feat/issues/$1-"*.md | sed 's/.*:\** */
 export FAKE_EVID="$T/proj/.scratch/feat/factory"
 export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T/projects" FAKE_STATE="$T" FAKE_MAIN="$T/proj" HEARTBEAT_SECS=1
 export HOME="$T/home"
-unset CODEX_HOME WORKER JUDGE IMPLEMENTER REVIEWERS MERGER MEMINFO MEM_MIN_KIB MEM_POLL_SECS MEM_ACK_FILE
+unset CODEX_HOME BUILDER REVIEWER DESIGN_REVIEWER JUDGE IMPLEMENTER REVIEWERS MERGER MEMINFO MEM_MIN_KIB MEM_POLL_SECS MEM_ACK_FILE
 for skill in code-review thermo-nuclear-review thermo-nuclear-code-quality-review performance-optimization principle-test-behavior-not-implementation interrogate arena; do
   for skilldir in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
     mkdir -p "$skilldir/$skill"
@@ -347,7 +351,9 @@ check "heartbeat writer has stopped after the run" "[ -n '$heartbeat_pid' ] && {
 check "snapshot holds no done or set entry" "[ \"\$(jq -r 'keys | length' $E/stage.json)\" = 0 ]"
 check "build evidence has the final message" "[ \"\$(cat $E/logs/01-build.md)\" = ok ]"
 check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"proof\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
-check "worker defaults to Codex sol at medium effort" "grep -q 'codex.*-m gpt-6.1-sol.*model_reasoning_effort=\"medium\"' $T/cli.log"
+check "the reviewer defaults to Codex sol at high effort" "grep -q 'codex.*-m gpt-6.1-sol.*model_reasoning_effort=\"high\"' $T/cli.log && ! grep -q 'codex.*model_reasoning_effort=\"medium\"' $T/cli.log"
+check "the builder defaults to Claude Opus at medium effort" "grep -qF '$HOME/.claude/skills/tdd/SKILL.md' $T/prompt-01-build && grep -q 'claude.*--model claude-opus-5-5 --effort medium' $T/cli.log"
+check "the design reviewer runs the code quality lens on Claude Opus at high effort" "grep -qF '$HOME/.claude/skills/thermo-nuclear-code-quality-review/SKILL.md' $T/prompt-feat-quality && grep -q 'claude.*--model claude-opus-5-5 --effort high' $T/cli.log && grep -qF 'the thermo-nuclear-review skill' $T/prompt-feat-defects"
 
 echo "== integration branch"
 setup; sed_in .scratch/feat/issues/02-u.md 's/Blocked by:\*\* 01/Blocked by:** None/'
@@ -541,7 +547,7 @@ check "timeline shows only the code review before merge" "[ \"\$(jq -rs 'map(sel
 check "snapshot showed the loop and round while reviewing" "[ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $T/snap-review-1-$M)\" = runningreview1 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-review-2-$M)\" = review2 ]"
 check "the fixer gets the current review and each earlier round" "grep -qF 'Fix every finding in $E/logs/01-review-r1-1.md.' $T/prompt-01-fix && grep -qF 'Fix every finding in $E/logs/01-review-r2-1.md. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: $E/logs/01-review-r1-1.md.' $T/prompt-01-fix"
 check "ticket review uses the integration diff and the ticket as its spec" "grep -qFx 'Use the code-review skill on git diff integration/feat...HEAD. The spec source is the ticket $S/issues/01-t.md.' $T/prompt-01-review"
-check "codex builds with the tdd skill and the agreed inputs" "grep -qFx 'Use the tdd skill to build the ticket $S/issues/01-t.md. The spec is $S/spec.md. The agreed seams are in the spec'\"'\"'s testing decisions. Ask no question.' $T/prompt-01-build"
+check "the builder builds with the tdd skill and the agreed inputs" "grep -qFx 'Use the skill at $HOME/.claude/skills/tdd/SKILL.md to build the ticket $S/issues/01-t.md. The spec is $S/spec.md. The agreed seams are in the spec'\"'\"'s testing decisions. Ask no question.' $T/prompt-01-build"
 check "build and fix limit tests to their changes" "grep -qFx 'Run only the tests that you add or change. The full test suite runs in a later stage.' $T/prompt-01-build && [ \"\$(grep -Fxc 'Run only the tests that you add or change. The full test suite runs in a later stage.' $T/prompt-01-fix)\" = 2 ] && ! grep -Eq 'poteto mode|verify.sh test|tautological' $T/prompt-01-build $T/prompt-01-fix"
 setup; RV="review/$M/1=EDIT" run
 check "reviewer that edits the worktree fails the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $E/stage.json)\" = failedreview1 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'changed HEAD or the worktree'"
@@ -592,7 +598,8 @@ check "clean lenses allow verification and landing" "[ $rc = 0 ] && [ \"\$(st 01
 
 check "each lens gets the specified skill and the full-set prompt" '
   (for pair in scope:code-review defects:thermo-nuclear-review quality:thermo-nuclear-code-quality-review performance:performance-optimization tests:principle-test-behavior-not-implementation; do
-    grep -qFx "Use the ${pair#*:} skill to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. The spec is $S/spec.md and the tickets are in $S/issues. Earlier rulings: none." "$T/prompt-feat-${pair%:*}" || exit 1
+    ref="the ${pair#*:} skill"; [ "${pair%:*}" != quality ] || ref="the skill at $HOME/.claude/skills/${pair#*:}/SKILL.md"
+    grep -qFx "Use $ref to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. The spec is $S/spec.md and the tickets are in $S/issues. Earlier rulings: none." "$T/prompt-feat-${pair%:*}" || exit 1
   done) &&
     grep -qFx "Review the tests in the diff. No tautological test." "$T/prompt-feat-tests" &&
     grep -qFx "Do not measure or optimise. Check the diff against the patterns that the skill lists." "$T/prompt-feat-performance"
@@ -657,7 +664,7 @@ check "proof failure holds rulings off main" '
   [ "$rc" -ne 0 ] && [ ! -e "$T/proj/$S/rulings" ] && [ "$(st 01)$(st 02)" = ready-for-agentready-for-agent ]
 '
 (cd "$T/proj" && "${F[@]}" retry "$S" set)
-git -C "$T/proj" commit --allow-empty -qm "Advance main before retry"
+(cd "$T/proj" && echo retry >retry.txt && git add retry.txt && git commit -qm "Advance main before retry")
 RULING=CLEAN RV="feat-tests/$M/2=FINDINGS" run
 check "a retry on a different commit preserves earlier ruling text for reviewers and landing" '
   [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
@@ -675,7 +682,7 @@ for action in NOVERDICT EDIT SWITCH; do
       grep -q "^set: failed at lenses, round 1:" <<<"$status"
   '
 done
-setup; RV="$(for r in $(seq 1 15); do printf 'feat-quality/%s/%s=FINDINGS ' "$M" "$r"; done)" run
+setup; RV="$(for r in $(seq 1 15); do printf 'feat-quality/claude-opus-5-5/%s=FINDINGS ' "$r"; done)" run
 check "15 lens rounds without agreement leave main and tickets untouched" '
   [ "$rc" -ne 0 ] && [ "$(st 01)$(st 02)" = ready-for-agentready-for-agent ] &&
     [ "$(git -C "$T/proj" rev-list --count main)" -eq 1 ] && [ ! -e "$T/prove.log" ] &&
@@ -686,17 +693,17 @@ check "15 lens rounds without agreement leave main and tickets untouched" '
 setup
 mv "$HOME/.agents/skills/performance-optimization/SKILL.md" "$T/performance-skill"
 run
-check "preflight reports the missing worker lens skill before any work starts" '
+check "preflight reports the missing reviewer lens skill before any work starts" '
   [ "$rc" -ne 0 ] && grep -q "lens skill.*performance-optimization.*codex" "$T/run.log" &&
     [ ! -e "$E" ] && [ ! -e "$T/cli.log" ]
 '
 mv "$T/performance-skill" "$HOME/.agents/skills/performance-optimization/SKILL.md"
 
-echo "== worker and judge roles"
-setup; WORKER=claude:worker-test:low JUDGE=codex:judge-test:high FAKE=conflict run
-check "role overrides choose the CLI, model and effort" "grep -q 'codex.*-m judge-test.*model_reasoning_effort=\"high\"' $T/cli.log && grep -q 'claude.*--model worker-test --effort low' $T/cli.log && [ \"\$(st 01)\" = done ]"
-
-check "Claude worker gets skill file paths" "grep -qF '$HOME/.claude/skills/tdd/SKILL.md' $T/prompt-01-build && grep -qF '$HOME/.claude/skills/code-review/SKILL.md' $T/prompt-01-review"
+echo "== roles"
+setup; BUILDER=claude:builder-test:low REVIEWER=claude:reviewer-test:high DESIGN_REVIEWER=codex:design-test:medium JUDGE=codex:judge-test:high FAKE=conflict run
+check "role overrides choose the CLI, model and effort" "grep -q 'codex.*-m judge-test.*model_reasoning_effort=\"high\"' $T/cli.log && grep -q 'codex.*-m design-test.*model_reasoning_effort=\"medium\"' $T/cli.log && grep -q 'claude.*--model builder-test --effort low' $T/cli.log && grep -q 'claude.*--model reviewer-test --effort high' $T/cli.log && [ \"\$(st 01)\" = done ]"
+check "the builder resolves the merge conflict and tests only the conflicted files" "grep -q 'claude.*--model builder-test --effort low' $T/cli.log && grep -qF 'Run only the tests for the files that had conflicts.' $T/prompt-set-merge"
+check "a Claude reviewer gets skill file paths" "grep -qF '$HOME/.claude/skills/code-review/SKILL.md' $T/prompt-01-review && grep -qF 'the thermo-nuclear-code-quality-review skill' $T/prompt-feat-quality"
 
 echo "== fresh build repairs a failing base check"
 setup; touch base-bad; sed_in .claude/skills/v/verify.sh 's/\[ ! -f bad \]/[ ! -f bad ] \&\& [ ! -f base-bad ]/'
@@ -788,7 +795,7 @@ check "the proof worker tests before the judge receives the two-worker foregroun
   grep -qFx "Prove the ticket set on a real instance with the verify skill at .claude/skills/v/SKILL.md, run from this worktree. Run .claude/skills/v/verify.sh test one time, in full. If anything fails, fix it, then prove it again. The spec is $S/spec.md and the tickets are in $S/issues. Do not deploy, release or push." "$T/prompt-set-proof" &&
   grep -qFx "Read $HOME/.claude/skills/interrogate/SKILL.md and follow it. It uses $HOME/.claude/skills/arena/SKILL.md." "$T/prompt-set-interrogate" &&
   grep -qFx "Scope: git diff main...HEAD. Intent: the spec $S/spec.md and the tickets in $S/issues. Ask no question." "$T/prompt-set-interrogate" &&
-  [ "$(sed -n 3p "$T/prompt-set-interrogate")" = "Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them. The command for one seat is: codex exec --dangerously-bypass-approvals-and-sandbox -m gpt-6.1-sol -c model_reasoning_effort=\\\"medium\\\" -C <seat worktree> -o <seat report> - < <seat prompt>" ] &&
+  [ "$(sed -n 3p "$T/prompt-set-interrogate")" = "Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them. The command for one seat is: codex exec --dangerously-bypass-approvals-and-sandbox -m gpt-6.1-sol -c model_reasoning_effort=\\\"high\\\" -C <seat worktree> -o <seat report> - < <seat prompt>" ] &&
   grep -qFx "VERDICT: CLEAN means that you keep no finding." "$T/prompt-set-interrogate" &&
   grep -q "^claude .*--model claude-opus-5-5 --effort medium" "$T/cli.log" &&
   [ "$(wc -l <"$T/prompt-set-interrogate")" -eq 6 ] &&
@@ -823,14 +830,23 @@ check "a verification commit returns to every lens before interrogate" '
   [ "$(cat "$T/interrogate.log")" = "$(git -C "$T/proj" rev-parse main^)" ] &&
   for skill in scope defects quality performance tests; do
     cmp -s "$T/full-test.log" "$T/head-feat-$skill" || exit 1
-  done
+  done &&
+  ls "$E"/logs/set-lenses/000002/r2-code-review.* >/dev/null 2>&1 && ! ls "$E"/logs/set-lenses/000002/r1-* >/dev/null 2>&1 &&
+  [ "$(jq -rs "map(select(.ticket == \"set\" and .stage == \"lenses\" and .outcome == \"clean\") | .round) | join(\" \")" "$E/timeline.jsonl")" = "1 2" ]
+'
+setup; VERIFY_FIX=scratch run
+check "a proof commit that changes only .scratch lands without another lens round" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
+  [ "$(wc -l <"$T/head-feat-scope")" -eq 1 ] && [ "$(wc -l <"$T/full-test.log")" -eq 1 ] &&
+  [ ! -e "$E/logs/set-lenses/000002" ] &&
+  git -C "$T/proj" cat-file -e main:.scratch/feat/evidence/proof.txt
 '
 setup; VERIFY_FIX=detached run
 check "a verification commit outside the integration branch stops proof" '
   [ "$rc" -ne 0 ] && [ "$(st 01)" = ready-for-agent ] &&
   [ "$(git -C "$T/proj" rev-list --count main)" -eq 1 ] &&
   [ ! -e "$T/prompt-set-interrogate" ] &&
-  [ "$(jq -r .set.reason "$E/stage.json")" = "worker left branch integration/feat" ]
+  [ "$(jq -r .set.reason "$E/stage.json")" = "agent left branch integration/feat" ]
 '
 setup; INTERROGATE=fail run
 check "a failed parent leaves main alone and records failure at proof" '

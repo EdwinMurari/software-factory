@@ -4,7 +4,7 @@
 
 **Blocked by:** 04
 
-**Status:** ready-for-agent
+**Status:** wontfix
 
 - [ ] A worker runs the full suite on the clean integration candidate and proves the set with the project's existing verify skill.
 - [ ] The judge runs `interrogate` against the integration diff from `main` with the spec and tickets as intent. The judge starts two worker seats in one foreground command and waits for them. The seats use the configured worker role and the same access as other agents. The prompt overrides the pstack model rules for these seats.

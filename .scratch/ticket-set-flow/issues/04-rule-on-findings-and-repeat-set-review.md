@@ -4,7 +4,7 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** wontfix
 
 - [ ] The judge receives all numbered findings, the spec, the tickets and earlier rulings. Every finding gets exactly one `fix`, `ticket` or `reject` ruling with evidence. Missing, duplicate or unknown finding IDs fail the round.
 - [ ] The default is `fix`. Missing required behaviour must be fixed. Defects in changed code must be fixed or disproved. A rejection quotes the code or spec that disproves the finding.

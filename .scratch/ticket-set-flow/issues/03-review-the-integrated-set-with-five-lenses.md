@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** wontfix
 
 - [ ] Install `performance-optimization` for the performance lens. Preflight names any missing lens skill and fails before starting the run.
 - [ ] Five fresh, read-only worker agents review the same commit in parallel. The lenses use `code-review`, `thermo-nuclear-review`, `thermo-nuclear-code-quality-review`, `performance-optimization` and `principle-test-behavior-not-implementation`.

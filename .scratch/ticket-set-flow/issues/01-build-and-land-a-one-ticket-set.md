@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** wontfix
 
 - [ ] The integration branch is named for the ticket set, starts at `main`, and is reused on a rerun. The ticket worktree starts at the integration tip.
 - [ ] The worker builds with `tdd`. The prompt delegates test guidance to upstream skills and directs builders and fixers to run only tests they change with the project's test tools. The factory runs the fast check after each write. Prompts give Claude the path to each skill it uses.

@@ -4,7 +4,7 @@
 
 **Blocked by:** 02, 05
 
-**Status:** ready-for-agent
+**Status:** wontfix
 
 - [ ] Status shows each ticket's stage and the set's stage and round. The stage snapshot and timeline preserve their existing shape and use a fixed entry for set stages.
 - [ ] A rerun reuses the integration branch and passed stages whose commit-bound results are still valid. A branch change invalidates the affected results. Passed ticket work is reused when it remains valid.

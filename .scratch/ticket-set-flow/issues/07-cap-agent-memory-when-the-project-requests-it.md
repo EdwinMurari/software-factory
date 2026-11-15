@@ -4,7 +4,7 @@
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** wontfix
 
 - [ ] With a cap set and `systemd-run` available, each agent runs in a scope with that memory limit and swap disabled. This covers workers, judges and proof seats.
 - [ ] With a cap set and `systemd-run` unavailable, the factory logs that it cannot apply the cap and continues. Projects without a cap keep their current launch behaviour.

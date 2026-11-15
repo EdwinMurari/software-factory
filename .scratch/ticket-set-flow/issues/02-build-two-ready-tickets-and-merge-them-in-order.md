@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** wontfix
 
 - [ ] Up to two tickets can build concurrently. A ticket starts only when it is `ready-for-agent` and each blocker is merged into this run's integration branch or is already done.
 - [ ] Each new ticket worktree starts at the integration tip. A dependent ticket can start after its blocker merges, before either ticket is marked done.

@@ -4,7 +4,7 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Each ticket round starts three reviewers in parallel, one for each ticket lens in the spec table, and each prompt names its skill
 - [ ] The quality lens uses the `DESIGN_REVIEWER` role, and the other two lenses use the `REVIEWER` role

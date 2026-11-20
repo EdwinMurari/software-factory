@@ -24,10 +24,10 @@ Where a ticket or the ticket set is in its path. A ticket's stages are build, re
 _Avoid_: Step, phase
 
 **Review loop**:
-One `code-review` loop per ticket. The worker reviews the ticket branch against the integration branch and uses the ticket file as the spec. A fresh worker fixes the findings. The loop ends when the review is clean or reaches the round limit.
+One loop per ticket. Each round, three ticket lenses review the same commit of the ticket branch in parallel: spec (`code-review`), quality (`thermo-nuclear-code-quality-review`) and tests (`principle-test-behavior-not-implementation`). Each diffs the ticket branch against the integration branch and uses the ticket file as the spec. One fresh worker fixes the findings of all lenses, then all three lenses run again. The loop ends when all three are clean on the same commit, or fails at the round limit. No judge rules on ticket findings.
 
 **Lens**:
-A read-only review of the full ticket set diff from `main` using one skill.
+A read-only review of a diff using one skill. A ticket lens reviews one ticket branch against the integration branch. A set lens reviews the full ticket set diff from `main`.
 
 **Lens round**:
 All five lenses review the same integration commit in parallel. If they report findings, the judge writes a ruling. If the ruling calls for fixes, one worker commits them and all five lenses run again. The set proceeds to final proof when a round has no findings to fix.

@@ -352,22 +352,21 @@ ticket_lens_prompt() {
 
 # review_loop ID: each round runs every ticket lens on the same commit. One fixer gets all findings of the round.
 review_loop() {
-  local id=$1 attempt round=0 ticket earlier="" findings log n skill rc
+  local id=$1 attempt round=0 ticket earlier="" findings log n rc
   local LENS_FINDINGS=()
   marker_passed "$id" review && return 0
   ticket="$(rel_file "$id")"
   # A retry continues the round numbers and keeps the earlier reports with findings.
-  for log in "$EVIDENCE/logs/$id-review-r"*-*.log; do
-    [[ "${log##*/}" =~ ^"$id"-review-r([0-9]+)- ]] || continue
-    [ "${BASH_REMATCH[1]}" -le "$round" ] || round=${BASH_REMATCH[1]}
-  done
-  for ((n = 1; n <= round; n++)); do
-    for skill in "${TICKET_LENS_SKILLS[@]}"; do
-      log="$EVIDENCE/logs/$id-review-r$n-$skill.md"
-      rc=0; verdict "$log" || rc=$?
-      if [ "$rc" -eq 2 ]; then earlier="${earlier:+$earlier, }$log"; fi
-    done
-  done
+  # Every reviewer log on disk counts, whatever its name after the round, so reports
+  # of an older factory version (one reviewer, "-rN-1") stay in the history.
+  while IFS=$'\t' read -r n log; do
+    [ "$n" -le "$round" ] || round=$n
+    rc=0; verdict "${log%.log}.md" || rc=$?
+    if [ "$rc" -eq 2 ]; then earlier="${earlier:+$earlier, }${log%.log}.md"; fi
+  done < <(for log in "$EVIDENCE/logs/$id-review-r"*-*.log; do
+      [[ "${log##*/}" =~ ^"$id"-review-r([0-9]+)-(.+)\.log$ ]] || continue
+      [[ "${BASH_REMATCH[2]}" == fix* ]] || printf '%s\t%s\n' "${BASH_REMATCH[1]}" "$log"
+    done | sort -n -k1,1 -s)
   for ((attempt = 1; attempt <= MAX_ROUNDS; attempt++)); do
     round=$((round + 1))
     stage_start "$id" review "$round" \

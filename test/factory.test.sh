@@ -658,6 +658,19 @@ check "retry keeps earlier ticket findings and shares them with the fixer" '
   [ "$(jq -rs "map(select(.ticket == \"01\" and .stage == \"review\") | (.round|tostring) + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "1:started 1:findings 2:started 2:failed 3:started 3:findings 4:started 4:clean" ]
 '
 
+setup; RV="review-scope/$M/1=FINDINGS review-scope/$M/2=CRASH" run
+# An older factory named its one review report 01-review-rN-1. Retry must keep it in the history.
+for ext in log md; do
+  mv "$E/logs/01-review-r1-code-review.$ext" "$E/logs/01-review-r1-1.$ext"
+  rm -f "$E/logs/01-review-r1-thermo-nuclear-code-quality-review.$ext" "$E/logs/01-review-r1-principle-test-behavior-not-implementation.$ext"
+done
+(cd "$T/proj" && "${F[@]}" retry "$S" 01); retry_rc=$?
+RV="review-scope/$M/3=FINDINGS" run
+check "retry keeps earlier findings in the report names of an older factory" '
+  [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] &&
+  grep -qFx "Fix every finding in $E/logs/01-review-r3-code-review.md. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: $E/logs/01-review-r1-1.md. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-01-fix"
+'
+
 echo "== lens rounds"
 setup
 (cd "$T/proj" && LENS_BARRIER=1 exec "${F[@]}" run "$S") >"$T/run.log" 2>&1 & runner=$!

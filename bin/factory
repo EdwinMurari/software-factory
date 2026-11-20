@@ -375,12 +375,13 @@ review_loop() {
     if [ "${#LENS_FINDINGS[@]}" -eq 0 ]; then
       stage_end "$id" review clean "$round" && mark_passed "$id" review; return
     fi
-    stage_end "$id" review findings "$round" || return 1
     printf -v findings '%s, ' "${LENS_FINDINGS[@]}"; findings=${findings%, }
     if [ "$attempt" -eq "$MAX_ROUNDS" ]; then
       fail "$id" review "findings remain after $MAX_ROUNDS rounds" "${LENS_FINDINGS[0]}" "$round"; return 1
     fi
-    write_step "$id" review "Fix every finding in $findings. The ticket is $ticket and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" || return 1
+    # The fix belongs to the round, so the round records its one result only after the fix: findings, or failed.
+    write_step "$id" review "Fix every finding in $findings. The ticket is $ticket and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" \
+      && stage_end "$id" review findings "$round" || return 1
     earlier="${earlier:+$earlier, }$findings"
   done
 }

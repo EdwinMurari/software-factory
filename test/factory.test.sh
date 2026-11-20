@@ -123,6 +123,11 @@ result="$(run_fake() {
         touch "$FAKE_STATE/ticket-lens-started-$skill"
         while [ ! -e "$FAKE_STATE/ticket-lens-release" ]; do sleep 0.05; done
       fi
+      # TICKET_LENS_HOLD=<skill> holds that one ticket lens until the test releases it.
+      if [ "${TICKET_LENS_HOLD:-}" = "$skill" ]; then
+        touch "$FAKE_STATE/ticket-lens-held"
+        while [ ! -e "$FAKE_STATE/ticket-lens-hold-release" ]; do sleep 0.05; done
+      fi
     fi
     if [ "$kind" = lens ]; then
       printf '%s\n' "$p" >>"$FAKE_STATE/prompt-${SET_NAME:-feat}-$skill"
@@ -142,8 +147,6 @@ result="$(run_fake() {
     fi
     act=CLEAN; for r in ${RV:-}; do [ "${r%%=*}" = "$skill/$model/$n" ] && act=${r#*=}; done
     cp "$FAKE_EVID/stage.json" "$FAKE_STATE/snap-$skill-$n-$model" 2>/dev/null
-    # REVIEW_DELAY=1 makes every ticket lens that does not crash end late.
-    [ "${REVIEW_DELAY:-}" != 1 ] || [ "$kind" != review ] || [ "$act" = CRASH ] || sleep 1
     case "$act" in
       EDIT) echo x >stray ;;
       COMMIT) echo y >c.txt && git add -A && git commit -qm Sneaky ;;
@@ -604,11 +607,26 @@ check "each ticket fix starts after its round recorded findings, so the run view
   [ "$(jq -rs "map(.stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")" "$T/timeline-at-fix-01")" = "review:1:findings review:2:findings" ]
 '
 
-setup; REVIEW_DELAY=1 RV="review-quality/$O/1=CRASH" run
+# The factory waits for the spec lens first. It crashes, while the tests lens is held until the test releases it.
+setup
+(cd "$T/proj" && RV="review-scope/$M/1=CRASH" TICKET_LENS_HOLD=review-tests exec "${F[@]}" run "$S") >"$T/run.log" 2>&1 & runner=$!
+for _ in $(seq 200); do
+  [ -f "$T/ticket-lens-held" ] && grep -qs 'reviewer diagnostic' "$E/logs/01-review-r1-code-review.log" && break
+  kill -0 "$runner" 2>/dev/null || break
+  sleep 0.05
+done
+# A factory that stops waiting at the first crash records the failure now. Give it time to do so.
+for _ in $(seq 20); do [ "$(jq -r '."01".state' "$E/stage.json")" = failed ] && break; sleep 0.1; done
+check "a crashed lens records no failure while another lens still runs" '
+  [ -f "$T/ticket-lens-held" ] && grep -qs "reviewer diagnostic" "$E/logs/01-review-r1-code-review.log" &&
+    [ "$(jq -r ".\"01\".state" "$E/stage.json")" = running ]
+'
+touch "$T/ticket-lens-hold-release"; wait "$runner"; rc=$?
 check "a crashed lens fails the ticket after the other two lenses have ended" '
   [ "$rc" -ne 0 ] && [ "$(st 01)" = ready-for-agent ] &&
-    jq -e ".\"01\" | .state == \"failed\" and .stage == \"review\" and .round == 1 and .reason == \"a reviewer exited non-zero\" and .log == \"$E/logs/01-review-r1-thermo-nuclear-code-quality-review.log\"" "$E/stage.json" >/dev/null &&
-    [ "$(tail -n 1 "$E/logs/01-review-r1-code-review.md")" = "VERDICT: CLEAN" ] &&
+    [ "$(jq -r ".\"01\".state" "$T/snap-review-tests-1-$M")" = running ] &&
+    jq -e ".\"01\" | .state == \"failed\" and .stage == \"review\" and .round == 1 and .reason == \"a reviewer exited non-zero\" and .log == \"$E/logs/01-review-r1-code-review.log\"" "$E/stage.json" >/dev/null &&
+    [ "$(tail -n 1 "$E/logs/01-review-r1-thermo-nuclear-code-quality-review.md")" = "VERDICT: CLEAN" ] &&
     [ "$(tail -n 1 "$E/logs/01-review-r1-principle-test-behavior-not-implementation.md")" = "VERDICT: CLEAN" ] &&
     [ ! -e "$T/prompt-01-fix" ]
 '
@@ -675,6 +693,17 @@ RV="review-scope/$M/3=FINDINGS" run
 check "retry keeps earlier findings in the report names of an older factory" '
   [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] &&
   grep -qFx "Fix every finding in $E/logs/01-review-r3-code-review.md. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: $E/logs/01-review-r1-1.md. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-01-fix"
+'
+
+setup; RV="review-quality/$O/1=CRASH" run
+# The older one-reviewer factory wrote this marker when its spec review passed.
+git -C "$T/work/proj/feat/01" rev-parse HEAD >"$E/markers/01-review"
+(cd "$T/proj" && "${F[@]}" retry "$S" 01); retry_rc=$?
+run
+check "a review marker of the older factory does not skip the three lenses" '
+  [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
+    [ "$(cat "$T/head-01-review-scope" "$T/head-01-review-quality" "$T/head-01-review-tests" | wc -l)" -eq 6 ] &&
+    [ -f "$E/logs/01-review-r2-thermo-nuclear-code-quality-review.md" ] && [ -f "$E/logs/01-review-r2-principle-test-behavior-not-implementation.md" ]
 '
 
 echo "== lens rounds"

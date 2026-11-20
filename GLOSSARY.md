@@ -27,10 +27,10 @@ _Avoid_: Step, phase
 One loop per ticket. Each round, three ticket lenses review the same commit of the ticket branch in parallel: spec (`code-review`), quality (`thermo-nuclear-code-quality-review`) and tests (`principle-test-behavior-not-implementation`). Each diffs the ticket branch against the integration branch and uses the ticket file as the spec. One fresh worker fixes the findings of all lenses, then all three lenses run again. The loop ends when all three are clean on the same commit, or fails at the round limit. No judge rules on ticket findings.
 
 **Lens**:
-A read-only review of a diff using one skill. A ticket lens reviews one ticket branch against the integration branch. A set lens reviews the full ticket set diff from `main`.
+A read-only review of a diff using one skill. A ticket lens reviews one ticket branch against the integration branch. There are three: `code-review`, `thermo-nuclear-code-quality-review` and `principle-test-behavior-not-implementation`. A set lens reviews the full ticket set diff from `main`. There are four: `code-review`, `thermo-nuclear-review`, `thermo-nuclear-code-quality-review` and `performance-optimization`.
 
 **Lens round**:
-All five lenses review the same integration commit in parallel. If they report findings, the judge writes a ruling. If the ruling calls for fixes, one worker commits them and all five lenses run again. The set proceeds to final proof when a round has no findings to fix.
+All four set lenses review the same integration commit in parallel. If they report findings, the judge writes a ruling. If the ruling calls for fixes, one worker commits them and all four set lenses run again. A ticket review round runs the three ticket lenses instead, with no judge. The set proceeds to final proof when a round has no findings to fix.
 
 **Worker**:
 The model role that builds, reviews, fixes, verifies the set and runs interrogate seats.

@@ -36,13 +36,12 @@ TICKET_LENS_SKILLS=(
   thermo-nuclear-code-quality-review
   principle-test-behavior-not-implementation
 )
-# The set runs these lenses on the full diff from main.
+# The set runs these lenses on the full diff from main. The tests lens runs only on tickets, which pass it before they merge.
 LENS_SKILLS=(
   code-review
   thermo-nuclear-review
   thermo-nuclear-code-quality-review
   performance-optimization
-  principle-test-behavior-not-implementation
 )
 # Non-interactive shells on Berry lack the agent CLIs and Node. Appended, so earlier entries win.
 export PATH="$PATH:/home/berry/.local/bin:/home/berry/.nvm/versions/node/v26.5.0/bin"
@@ -479,7 +478,6 @@ set_lens_prompt() {
   echo "Use $(skill_ref "$1" "$2") to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. The spec is $SET/spec.md and the tickets are in $SET/issues. Earlier rulings: ${rulings:-none}."
   case "$2" in
     performance-optimization) echo "Do not measure or optimise. Check the diff against the patterns that the skill lists." ;;
-    principle-test-behavior-not-implementation) echo "Review the tests in the diff. No tautological test." ;;
   esac
   echo "$READ_ONLY"
 }

@@ -109,10 +109,12 @@ timeline() { # ID STAGE ROUND OUTCOME: one appended event
 # ROUND is 0 outside a review loop.
 stage_start() { ticket_state "$1" running "$2" "${3:-0}" && timeline "$1" "$2" "${3:-0}" started; }
 stage_end() { timeline "$1" "$2" "${4:-0}" "${3:-passed}"; }
+# A stage run has one result event. While ROUND_RESULTED is set (a ticket fix after its round recorded findings),
+# fail records the failure in the stage snapshot only.
 fail() { # ID STAGE REASON LOG [ROUND]
   local rc=0
   ticket_state "$1" failed "$2" "${5:-0}" "$3" "${4:-}" || rc=1
-  timeline "$1" "$2" "${5:-0}" failed || rc=1
+  [ -n "${ROUND_RESULTED:-}" ] || timeline "$1" "$2" "${5:-0}" failed || rc=1
   log "$1 failed: $3"; [ "$rc" -eq 0 ] || log "$1: could not record the failure in the evidence"
   return 0
 }
@@ -378,9 +380,9 @@ review_loop() {
     if [ "$attempt" -eq "$MAX_ROUNDS" ]; then
       fail "$id" review "findings remain after $MAX_ROUNDS rounds" "${LENS_FINDINGS[0]}" "$round"; return 1
     fi
-    # The fix belongs to the round, so the round records its one result only after the fix: findings, or failed.
-    write_step "$id" review "Fix every finding in $findings. The ticket is $ticket and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" \
-      && stage_end "$id" review findings "$round" || return 1
+    # The findings event ends the round and starts its fix: the run viewer draws the fix from it.
+    stage_end "$id" review findings "$round" || return 1
+    ROUND_RESULTED=1 write_step "$id" review "Fix every finding in $findings. The ticket is $ticket and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" || return 1
     earlier="${earlier:+$earlier, }$findings"
   done
 }

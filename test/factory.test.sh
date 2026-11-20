@@ -187,7 +187,10 @@ result="$(run_fake() {
       [ -d "$seats/seat one" ] && [ -d "$seats/seat two" ] || exit 1
     echo fixed >proof-output.txt && git add proof-output.txt && git commit -qm 'Fix proved finding' || exit 1
     touch "$FAKE_STATE/proof-fixed" ;;
-  *"Fix every finding"*) [ "${NO_FIX_COMMIT:-}" = 1 ] || { echo fix >>"built-${PWD##*/}${SET_NAME:+-$SET_NAME}.txt"; git add -A; git commit -qm Fix; } ;;
+  *"Fix every finding"*)
+    # The run viewer draws a ticket fix from the findings event before it, so record the last event at each fix.
+    tail -n 1 "$FAKE_EVID/timeline.jsonl" >>"$FAKE_STATE/timeline-at-fix-${PWD##*/}" 2>/dev/null
+    [ "${NO_FIX_COMMIT:-}" = 1 ] || { echo fix >>"built-${PWD##*/}${SET_NAME:+-$SET_NAME}.txt"; git add -A; git commit -qm Fix; } ;;
   *"Prove the ticket"*)
     echo "$PWD" >>"$FAKE_STATE/prove.log"
     grep -h 'Status' .scratch/*/issues/*.md >"$FAKE_STATE/status-at-prove"
@@ -257,7 +260,7 @@ chmod +x "$T/bin/"*
 
 # setup [no-env|no-skill]: a main checkout with a ticket set and a fake verify skill.
 setup() {
-  rm -rf "$T/proj" "$T/work" "$T/cli.log" "$T"/prompt-* "$T"/cnt-* "$T"/snap-* "$T"/seen-* "$T"/head-* "$T"/lens-started-* "$T/lens-release" "$T"/ticket-lens-started-* "$T/ticket-lens-release" "$T/prove.log" "$T/status-at-prove" "$T/raced" "$T/full-test.log" "$T/interrogate.log" "$T/proof-seats" "$T/proof-fixed"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
+  rm -rf "$T/proj" "$T/work" "$T/cli.log" "$T"/prompt-* "$T"/cnt-* "$T"/snap-* "$T"/seen-* "$T"/head-* "$T"/lens-started-* "$T/lens-release" "$T"/ticket-lens-started-* "$T/ticket-lens-release" "$T"/timeline-at-fix-* "$T/prove.log" "$T/status-at-prove" "$T/raced" "$T/full-test.log" "$T/interrogate.log" "$T/proof-seats" "$T/proof-fixed"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
   git init -q -b main; git config user.email t@t; git config user.name t
   mkdir -p .scratch/feat/issues .claude/skills/v
   echo spec >.scratch/feat/spec.md
@@ -597,6 +600,9 @@ check "after each fix all three lenses review the new commit, also the clean one
 check "the timeline has one started and one result event for each review round" '
   [ "$(jq -rs "map(select(.ticket == \"01\" and .stage == \"review\") | (.round|tostring) + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "1:started 1:findings 2:started 2:findings 3:started 3:clean" ]
 '
+check "each ticket fix starts after its round recorded findings, so the run viewer can show the fix" '
+  [ "$(jq -rs "map(.stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")" "$T/timeline-at-fix-01")" = "review:1:findings review:2:findings" ]
+'
 
 setup; REVIEW_DELAY=1 RV="review-quality/$O/1=CRASH" run
 check "a crashed lens fails the ticket after the other two lenses have ended" '
@@ -643,7 +649,7 @@ for action in EXTRA DUPLICATE; do
   check "$action verdict fails the ticket" "[ $rc -ne 0 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q VERDICT"
 done
 setup; RV="review-scope/$M/1=FINDINGS" NO_FIX_COMMIT=1 run
-check "fixer must commit its changes" "[ $rc -ne 0 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'fixer made no commit' && [ \"\$(jq -rs 'map(select(.ticket == \"01\" and .stage == \"review\") | (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = '1:started 1:failed' ]"
+check "fixer must commit its changes, and its failure adds no second result to the round" "[ $rc -ne 0 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'fixer made no commit' && [ \"\$(jq -rs 'map(select(.ticket == \"01\" and .stage == \"review\") | (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = '1:started 1:findings' ]"
 setup; RV="$(for r in $(seq 1 15); do printf "review-scope/%s/%s=FINDINGS " "$M" "$r"; done)" run
 check "findings after 15 rounds fail the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + (.round|tostring)' $E/stage.json)\" = failed15 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q '15 rounds' && [ \$(git -C $T/proj log --all --format=%s | grep -c '^Fix$') = 14 ] && [ \"\$(cat $T/cnt-review-quality-claude-opus-5-5) \$(cat $T/cnt-review-tests-$M)\" = '15 15' ] && [ \"\$(jq -rs 'map(select(.ticket == \"01\" and .stage == \"review\" and .round >= 14) | (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = '14:started 14:findings 15:started 15:failed' ]"
 

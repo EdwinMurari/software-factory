@@ -22,6 +22,7 @@ set -euo pipefail
 # Outside Syncthing, so worktrees never sync between hosts.
 WORK_ROOT="${WORK_ROOT:-$([ -d /srv/appdata/berry ] && echo /srv/appdata/berry/work || echo "$HOME/.local/share/factory/work")}"
 BUILDER="${BUILDER:-claude:claude-opus-5-5:medium}"
+FIXER="${FIXER:-codex:gpt-6.2-sol:medium}"
 REVIEWER="${REVIEWER:-codex:gpt-6.2-sol:high}"
 DESIGN_REVIEWER="${DESIGN_REVIEWER:-claude:claude-opus-5-5:high}"
 JUDGE="${JUDGE:-claude:claude-opus-5-5:medium}"
@@ -193,14 +194,15 @@ skill_ref() {
 WRITING_TESTS="Run only the tests that you add or change. The full test suite runs in a later stage."
 READ_ONLY="Change no file. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS."
 
-# write_step ID STAGE TASK [ROUND] [LOG] [RECORD]: run the builder and check its worktree. RECORD goes to fail.
+# write_step ID STAGE TASK [ROUND] [LOG] [RECORD]: run the builder, or the fixer for a round, and check its worktree.
+# RECORD goes to fail.
 write_step() {
-  local id=$1 stage=$2 round=${4:-0} logp="$EVIDENCE/logs/$1-$2" record=${6:-} before test_scope=""
-  [ "$round" -eq 0 ] || logp+="-r$round-fix"
+  local id=$1 stage=$2 round=${4:-0} logp="$EVIDENCE/logs/$1-$2" record=${6:-} before test_scope="" role="$BUILDER" who=builder
+  [ "$round" -eq 0 ] || { logp+="-r$round-fix"; role="$FIXER"; who=fixer; }
   logp="${5:-$logp}"
   if [ "$stage" = build ] || [ "$round" -gt 0 ]; then test_scope=$'\n'"$WRITING_TESTS"; fi
   before="$(git -C "$WORK/$id" rev-parse HEAD)"
-  agent "$BUILDER" "$WORK/$id" "$logp" <<PROMPT || { fail "$id" "$stage" "builder exited non-zero" "$logp.log" "$round" "$record"; return 1; }
+  agent "$role" "$WORK/$id" "$logp" <<PROMPT || { fail "$id" "$stage" "$who exited non-zero" "$logp.log" "$round" "$record"; return 1; }
 $3
 Work only in this worktree, on branch $(branch_of "$id"). Commit your work and make $VERIFY check pass. Do not push, touch main or other worktrees, or edit a ticket's Status line.$test_scope
 PROMPT
@@ -842,7 +844,7 @@ preflight() {
   esac
   VERIFY="$VERIFY_SKILL/verify.sh"   # relative, so it resolves inside each worktree
   local role skill lens_cli judge_cli="${JUDGE%%:*}"
-  for role in "$BUILDER" "$REVIEWER" "$DESIGN_REVIEWER" "$JUDGE"; do command -v "${role%%:*}" >/dev/null || die "${role%%:*} CLI not found"; done
+  for role in "$BUILDER" "$FIXER" "$REVIEWER" "$DESIGN_REVIEWER" "$JUDGE"; do command -v "${role%%:*}" >/dev/null || die "${role%%:*} CLI not found"; done
   for skill in "${TICKET_LENS_SKILLS[@]}" "${LENS_SKILLS[@]}"; do
     lens_cli="$(lens_role "$skill")"; lens_cli="${lens_cli%%:*}"
     installed_skill_file "$lens_cli" "$skill" >/dev/null || die "missing lens skill $skill for $lens_cli on this host"
@@ -910,7 +912,7 @@ start_job() {
   else ticket_state "$1" running build 0 || return 1; ( ticket_job "$1" ) &
   fi
   JOBS[$!]=$1
-  if [ "$1" = set ]; then log "start: the ticket set's lenses, final proof and landing"; else log "start: $1; builder $BUILDER, reviewer $REVIEWER"; fi
+  if [ "$1" = set ]; then log "start: the ticket set's lenses, final proof and landing"; else log "start: $1; builder $BUILDER, fixer $FIXER, reviewer $REVIEWER"; fi
 }
 stop_job_processes() {
   local pid=$1
@@ -1084,7 +1086,7 @@ usage: factory run|status <ticket-set>
 Each ticket passes one review loop before it merges. Each round, three ticket lenses review the same commit in
 parallel: code-review, thermo-nuclear-code-quality-review and principle-test-behavior-not-implementation. One fixer
 gets all their findings. The loop ends when all three are clean on the same commit, or fails after 15 rounds.
-Override the roles with BUILDER (builds, fixes, proofs and merge conflicts), REVIEWER (the spec and tests lenses, the
+Override the roles with BUILDER (builds, proofs and merge conflicts), FIXER (review fixes), REVIEWER (the spec and tests lenses, the
 set lenses and interrogate seats), DESIGN_REVIEWER (the code quality lens) or JUDGE (lens rulings and interrogate).
 Use cli:model[:effort] for each role.
 USAGE

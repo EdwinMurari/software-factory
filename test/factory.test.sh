@@ -281,7 +281,7 @@ st() { grep -m1 Status "$T/proj/.scratch/feat/issues/$1-"*.md | sed 's/.*:\** */
 export FAKE_EVID="$T/proj/.scratch/feat/factory"
 export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T/projects" FAKE_STATE="$T" FAKE_MAIN="$T/proj" HEARTBEAT_SECS=1
 export HOME="$T/home"
-unset CODEX_HOME BUILDER REVIEWER DESIGN_REVIEWER JUDGE IMPLEMENTER REVIEWERS MERGER MEMINFO MEM_MIN_KIB MEM_POLL_SECS MEM_ACK_FILE
+unset CODEX_HOME BUILDER FIXER REVIEWER DESIGN_REVIEWER JUDGE IMPLEMENTER REVIEWERS MERGER MEMINFO MEM_MIN_KIB MEM_POLL_SECS MEM_ACK_FILE
 for skill in code-review thermo-nuclear-review thermo-nuclear-code-quality-review performance-optimization principle-test-behavior-not-implementation interrogate arena; do
   for skilldir in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
     mkdir -p "$skilldir/$skill"
@@ -370,7 +370,7 @@ check "heartbeat writer has stopped after the run" "[ -n '$heartbeat_pid' ] && {
 check "snapshot holds no done or set entry" "[ \"\$(jq -r 'keys | length' $E/stage.json)\" = 0 ]"
 check "build evidence has the final message" "[ \"\$(cat $E/logs/01-build.md)\" = ok ]"
 check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"proof\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
-check "the reviewer defaults to Codex sol at high effort" "grep -q 'codex.*-m gpt-6.2-sol.*model_reasoning_effort=\"high\"' $T/cli.log && ! grep -q 'codex.*model_reasoning_effort=\"medium\"' $T/cli.log"
+check "the reviewer defaults to Codex sol at high effort" "grep -q 'codex.*-m gpt-6.2-sol.*model_reasoning_effort=\"high\"' $T/cli.log"
 check "the builder defaults to Claude Opus at medium effort" "grep -qF '$HOME/.claude/skills/tdd/SKILL.md' $T/prompt-01-build && grep -q 'claude.*--model claude-opus-5-5 --effort medium' $T/cli.log"
 check "the design reviewer runs the code quality lens on Claude Opus at high effort" "grep -qF '$HOME/.claude/skills/thermo-nuclear-code-quality-review/SKILL.md' $T/prompt-feat-quality && grep -q 'claude.*--model claude-opus-5-5 --effort high' $T/cli.log && grep -qF 'the thermo-nuclear-review skill' $T/prompt-feat-defects"
 
@@ -642,6 +642,7 @@ echo "== ticket review loop"
 M=gpt-6.2-sol
 setup; RV="review-scope/$M/1=FINDINGS review-scope/$M/2=FINDINGS" run
 check "one loop passes after two fixes and the ticket lands" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Fix$') = 2 ]"
+check "fixes run on Codex sol at medium effort by default, builds stay on the builder" "[ \"\$(grep -c 'codex.*-m gpt-6.2-sol.*model_reasoning_effort=\"medium\"' $T/cli.log)\" = 2 ] && grep -q 'claude.*--model claude-opus-5-5 --effort medium' $T/cli.log"
 check "ticket review findings never go to the judge" '[ ! -e "$T/prompt-01-ruling" ] && [ ! -e "$T/prompt-02-ruling" ]'
 check "timeline shows only the code review before merge" "[ \"\$(jq -rs 'map(select(.ticket == \"01\" and .outcome != \"started\") | .stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'build:0:passed review:1:findings review:2:findings review:3:clean merge:0:passed' ] && [ \"\$(jq -rs 'map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'lenses:clean proof:passed land:passed' ]"
 check "snapshot showed the loop and round while reviewing" "[ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $T/snap-review-scope-1-$M)\" = runningreview1 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-review-scope-2-$M)\" = review2 ]"
@@ -832,7 +833,7 @@ check "preflight reports the missing tests lens skill, which only tickets run, b
 mv "$T/tests-skill" "$HOME/.agents/skills/principle-test-behavior-not-implementation/SKILL.md"
 
 echo "== roles"
-setup; BUILDER=claude:builder-test:low REVIEWER=claude:reviewer-test:high DESIGN_REVIEWER=codex:design-test:medium JUDGE=codex:judge-test:high FAKE=conflict run
+setup; BUILDER=claude:builder-test:low FIXER=claude:fixer-test:low REVIEWER=claude:reviewer-test:high DESIGN_REVIEWER=codex:design-test:medium JUDGE=codex:judge-test:high FAKE=conflict run
 check "role overrides choose the CLI, model and effort" "grep -q 'codex.*-m judge-test.*model_reasoning_effort=\"high\"' $T/cli.log && grep -q 'codex.*-m design-test.*model_reasoning_effort=\"medium\"' $T/cli.log && grep -q 'claude.*--model builder-test --effort low' $T/cli.log && grep -q 'claude.*--model reviewer-test --effort high' $T/cli.log && [ \"\$(st 01)\" = done ]"
 check "the builder resolves the merge conflict and tests only the conflicted files" "grep -q 'claude.*--model builder-test --effort low' $T/cli.log && grep -qF 'Run only the tests for the files that had conflicts.' $T/prompt-set-merge"
 check "a Claude reviewer gets skill file paths" "grep -qF '$HOME/.claude/skills/code-review/SKILL.md' $T/prompt-01-review && grep -qF 'the thermo-nuclear-code-quality-review skill' $T/prompt-feat-quality"

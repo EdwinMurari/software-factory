@@ -57,11 +57,12 @@ The builder builds each ticket with `tdd`. Then each ticket passes a review loop
 
 One builder fixes the findings of all lenses in the round, then all three lenses review the new commit. The ticket passes when all three are clean on the same commit. No judge rules on ticket findings. Each lens writes `<id>-review-r<round>-<skill>.log` and `.md` under `factory/logs/`. A retry continues the round numbers and gives the fixer the earlier reports. The factory stops after 15 rounds if findings remain. After a clean review, the factory merges the ticket into the integration branch. The builder resolves merge conflicts and runs only the tests for the conflicted files. The judge rules on set findings.
 
-The factory has four roles. Each role is `cli:model[:effort]`. Set the environment variable to override a default when you start the factory.
+The factory has five roles. Each role is `cli:model[:effort]`. Set the environment variable to override a default when you start the factory.
 
 | Role | Work | Default |
 | --- | --- | --- |
-| `BUILDER` | Builds, fixes, the proof and merge conflicts | `claude:claude-opus-5-5:medium` |
+| `BUILDER` | Builds, the proof and merge conflicts | `claude:claude-opus-5-5:medium` |
+| `FIXER` | Fixes after ticket and set reviews | `codex:gpt-6.2-sol:medium` |
 | `REVIEWER` | The spec and tests ticket lenses, four set lenses and the interrogate seats | `codex:gpt-6.2-sol:high` |
 | `DESIGN_REVIEWER` | The `thermo-nuclear-code-quality-review` lens, for tickets and the set | `claude:claude-opus-5-5:high` |
 | `JUDGE` | Lens rulings and the interrogate parent | `claude:claude-opus-5-5:medium` |

@@ -316,7 +316,7 @@ chmod +x "$T/bin/systemd-run"
 setup
 echo 'AGENT_MEMORY_MAX="8G"' >>.factory.env
 echo base >shared.txt; git add -A; git commit -qm config
-REQUIRE_SCOPE=1 FAKE=conflict RV='feat-performance/gpt-6.1-sol/1=FINDINGS' run
+REQUIRE_SCOPE=1 FAKE=conflict RV='feat-performance/gpt-6.2-sol/1=FINDINGS' run
 check "the capped run lands after scoped worker, judge and seat launches" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
   [ "$(sort -u "$T/scoped-agents")" = "$(printf "%s\n" build fix interrogate lens merge proof review ruling seat)" ] &&
@@ -370,7 +370,7 @@ check "heartbeat writer has stopped after the run" "[ -n '$heartbeat_pid' ] && {
 check "snapshot holds no done or set entry" "[ \"\$(jq -r 'keys | length' $E/stage.json)\" = 0 ]"
 check "build evidence has the final message" "[ \"\$(cat $E/logs/01-build.md)\" = ok ]"
 check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"proof\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
-check "the reviewer defaults to Codex sol at high effort" "grep -q 'codex.*-m gpt-6.1-sol.*model_reasoning_effort=\"high\"' $T/cli.log && ! grep -q 'codex.*model_reasoning_effort=\"medium\"' $T/cli.log"
+check "the reviewer defaults to Codex sol at high effort" "grep -q 'codex.*-m gpt-6.2-sol.*model_reasoning_effort=\"high\"' $T/cli.log && ! grep -q 'codex.*model_reasoning_effort=\"medium\"' $T/cli.log"
 check "the builder defaults to Claude Opus at medium effort" "grep -qF '$HOME/.claude/skills/tdd/SKILL.md' $T/prompt-01-build && grep -q 'claude.*--model claude-opus-5-5 --effort medium' $T/cli.log"
 check "the design reviewer runs the code quality lens on Claude Opus at high effort" "grep -qF '$HOME/.claude/skills/thermo-nuclear-code-quality-review/SKILL.md' $T/prompt-feat-quality && grep -q 'claude.*--model claude-opus-5-5 --effort high' $T/cli.log && grep -qF 'the thermo-nuclear-review skill' $T/prompt-feat-defects"
 
@@ -452,14 +452,14 @@ setup; rm -f "$T/review-started" "$T/review-release"
 for _ in $(seq 100); do [ -e "$T/review-started" ] && break; sleep 0.1; done
 kill -TERM "$runner"; wait "$runner" || true
 run
-check "interrupted review resumes without rebuilding" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/cnt-review-scope-gpt-6.1-sol)\" = 3 ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
+check "interrupted review resumes without rebuilding" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/cnt-review-scope-gpt-6.2-sol)\" = 3 ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
 setup; rm -f "$T/review-started" "$T/review-release"
 (cd "$T/proj" && REVIEW_BARRIER=02 exec "${F[@]}" run "$S") >"$T/interrupted-review.log" 2>&1 & runner=$!
 for _ in $(seq 100); do [ -e "$T/review-started" ] && break; sleep 0.1; done
 kill -TERM "$runner"; wait "$runner" || true
 tip_before="$(git -C "$T/proj" rev-parse integration/feat)"
 run
-check "a rerun uses the same integration branch and does not repeat the merged ticket" "[ $rc -eq 0 ] && [ \"\$(st 01)\$(st 02)\" = donedone ] && git -C $T/proj merge-base --is-ancestor $tip_before main && [ \"\$(cat $T/cnt-review-scope-gpt-6.1-sol)\" = 3 ] && [ \$(jq -s '[.[] | select(.ticket == \"01\" and .stage == \"merge\" and .outcome == \"passed\")] | length' $E/timeline.jsonl) = 1 ]"
+check "a rerun uses the same integration branch and does not repeat the merged ticket" "[ $rc -eq 0 ] && [ \"\$(st 01)\$(st 02)\" = donedone ] && git -C $T/proj merge-base --is-ancestor $tip_before main && [ \"\$(cat $T/cnt-review-scope-gpt-6.2-sol)\" = 3 ] && [ \$(jq -s '[.[] | select(.ticket == \"01\" and .stage == \"merge\" and .outcome == \"passed\")] | length' $E/timeline.jsonl) = 1 ]"
 
 echo "== Git killed after fast-forward"
 setup; rm -f "$T/main-checked"
@@ -558,7 +558,7 @@ FAKE=breakverify run; unset FAKE
 check "root skill: a branch that breaks verify.sh never reaches main" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \$(git -C $T/proj rev-list --count main) = 2 ]"
 
 echo "== ticket lenses"
-M=gpt-6.1-sol O=claude-opus-5-5
+M=gpt-6.2-sol O=claude-opus-5-5
 setup
 (cd "$T/proj" && TICKET_LENS_BARRIER=1 exec "${F[@]}" run "$S") >"$T/run.log" 2>&1 & runner=$!
 for _ in $(seq 100); do
@@ -639,7 +639,7 @@ for action in NOVERDICT EDIT; do
 done
 
 echo "== ticket review loop"
-M=gpt-6.1-sol
+M=gpt-6.2-sol
 setup; RV="review-scope/$M/1=FINDINGS review-scope/$M/2=FINDINGS" run
 check "one loop passes after two fixes and the ticket lands" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Fix$') = 2 ]"
 check "ticket review findings never go to the judge" '[ ! -e "$T/prompt-01-ruling" ] && [ ! -e "$T/prompt-02-ruling" ]'
@@ -927,7 +927,7 @@ check "the proof worker tests before the judge receives the two-worker foregroun
   grep -qFx "Prove the ticket set on a real instance with the verify skill at .claude/skills/v/SKILL.md, run from this worktree. Run .claude/skills/v/verify.sh test one time, in full. If anything fails, fix it, then prove it again. The spec is $S/spec.md and the tickets are in $S/issues. Do not deploy, release or push." "$T/prompt-set-proof" &&
   grep -qFx "Read $HOME/.claude/skills/interrogate/SKILL.md and follow it. It uses $HOME/.claude/skills/arena/SKILL.md." "$T/prompt-set-interrogate" &&
   grep -qFx "Scope: git diff main...HEAD. Intent: the spec $S/spec.md and the tickets in $S/issues. Ask no question." "$T/prompt-set-interrogate" &&
-  [ "$(sed -n 3p "$T/prompt-set-interrogate")" = "Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them. The command for one seat is: codex exec --dangerously-bypass-approvals-and-sandbox -m gpt-6.1-sol -c model_reasoning_effort=\\\"high\\\" -C <seat worktree> -o <seat report> - < <seat prompt>" ] &&
+  [ "$(sed -n 3p "$T/prompt-set-interrogate")" = "Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them. The command for one seat is: codex exec --dangerously-bypass-approvals-and-sandbox -m gpt-6.2-sol -c model_reasoning_effort=\\\"high\\\" -C <seat worktree> -o <seat report> - < <seat prompt>" ] &&
   grep -qFx "VERDICT: CLEAN means that you keep no finding." "$T/prompt-set-interrogate" &&
   grep -q "^claude .*--model claude-opus-5-5 --effort medium" "$T/cli.log" &&
   [ "$(wc -l <"$T/prompt-set-interrogate")" -eq 6 ] &&

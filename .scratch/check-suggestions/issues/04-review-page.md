@@ -2,7 +2,7 @@
 
 **What to build:** The `checks` stage renders one standalone HTML page from the data file and publishes it as a private Berry artefact. Each suggestion is a card with tick boxes for its permitted choices. The page builds the `factory checks` command from the ticked choices. `factory status` shows the link. See "Review page" in [the spec](../spec.md).
 
-**Blocked by:** 03
+**Blocked by:** 01
 
 **Status:** ready-for-agent
 
@@ -27,3 +27,4 @@
 
 - The artefact viewer runs HTML in a sandbox with an opaque origin. Read `services/file-publisher/ARTEFACTS.md` in the Berry workspace for the limits and the publish command.
 - On Berry the helper needs `--local`. On the Mac it does not.
+- Tickets 02 and 03 can run at the same time as this ticket, so their code can be absent here. Take the `ready-with-old-failures` state, the old places and the form of the `factory checks` command from the spec, not from their code.

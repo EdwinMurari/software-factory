@@ -159,6 +159,7 @@ result="$(run_fake() {
       EXTRA) printf 'VERDICT: CLEAN\nmore text\n' ;;
       DUPLICATE) printf 'VERDICT: CLEAN\nVERDICT: CLEAN\n' ;;
       FINDINGS|EDIT|COMMIT) printf 'FINDING-%s-%s-r%s\nVERDICT: FINDINGS\n' "$model" "$skill" "$n" ;;
+      NITS) printf 'optional idea\nVERDICT: NITS\n' ;;
       *) printf 'no findings\nVERDICT: CLEAN\n' ;;
     esac
     return
@@ -577,9 +578,9 @@ check "three clean lenses on the same commit merge the ticket in one round" '
 '
 check "each ticket lens gets the spec prompt, its skill and its role" '
   ticket="$S/issues/01-t.md" &&
-    [ "$(cat "$T/prompt-01-review-scope")" = "$(printf "Use the code-review skill on git diff integration/feat...HEAD. The spec source is the ticket %s.\nChange no file. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS." "$ticket")" ] &&
-    [ "$(cat "$T/prompt-01-review-quality")" = "$(printf "Use the skill at %s on git diff integration/feat...HEAD. The spec source is the ticket %s.\nChange no file. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS." "$HOME/.claude/skills/thermo-nuclear-code-quality-review/SKILL.md" "$ticket")" ] &&
-    [ "$(cat "$T/prompt-01-review-tests")" = "$(printf "Use the principle-test-behavior-not-implementation skill on git diff integration/feat...HEAD. The spec source is the ticket %s.\nReview the tests in the diff. No tautological test.\nChange no file. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS." "$ticket")" ] &&
+    [ "$(cat "$T/prompt-01-review-scope")" = "$(printf "Use the code-review skill on git diff integration/feat...HEAD. The spec source is the ticket %s.\nChange no file. Approve a change that meets its spec and improves the code, even if it is not perfect. End your final message with exactly one line: VERDICT: FINDINGS if something must change before merge, VERDICT: NITS if you have only optional improvements, or VERDICT: CLEAN." "$ticket")" ] &&
+    [ "$(cat "$T/prompt-01-review-quality")" = "$(printf "Use the skill at %s on git diff integration/feat...HEAD. The spec source is the ticket %s.\nChange no file. Approve a change that meets its spec and improves the code, even if it is not perfect. End your final message with exactly one line: VERDICT: FINDINGS if something must change before merge, VERDICT: NITS if you have only optional improvements, or VERDICT: CLEAN." "$HOME/.claude/skills/thermo-nuclear-code-quality-review/SKILL.md" "$ticket")" ] &&
+    [ "$(cat "$T/prompt-01-review-tests")" = "$(printf "Use the principle-test-behavior-not-implementation skill on git diff integration/feat...HEAD. The spec source is the ticket %s.\nReview the tests in the diff. No tautological test.\nChange no file. Approve a change that meets its spec and improves the code, even if it is not perfect. End your final message with exactly one line: VERDICT: FINDINGS if something must change before merge, VERDICT: NITS if you have only optional improvements, or VERDICT: CLEAN." "$ticket")" ] &&
     [ "$(cat "$T/cnt-review-scope-$M") $(cat "$T/cnt-review-quality-$O") $(cat "$T/cnt-review-tests-$M")" = "2 2 2" ]
 '
 check "each ticket lens writes its own log and report named by ticket, round and skill" '
@@ -592,8 +593,8 @@ setup; RV="review-scope/$M/1=FINDINGS review-quality/$O/1=FINDINGS review-tests/
 r="$E/logs/01-review-r"
 check "one fixer gets the reports with findings of each round and the earlier rounds" '
   [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
-    [ "$(sed -n 1p "$T/prompt-01-fix")" = "Fix every finding in ${r}1-code-review.md, ${r}1-thermo-nuclear-code-quality-review.md. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: none. A finding that came back was not fixed at its cause: fix the cause." ] &&
-    grep -qFx "Fix every finding in ${r}2-principle-test-behavior-not-implementation.md. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: ${r}1-code-review.md, ${r}1-thermo-nuclear-code-quality-review.md. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-01-fix" &&
+    [ "$(sed -n 1p "$T/prompt-01-fix")" = "Fix every finding in ${r}1-code-review.md, ${r}1-thermo-nuclear-code-quality-review.md that must change before merge, with the smallest change that fixes its cause. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: none. A finding that came back was not fixed at its cause: fix the cause." ] &&
+    grep -qFx "Fix every finding in ${r}2-principle-test-behavior-not-implementation.md that must change before merge, with the smallest change that fixes its cause. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: ${r}1-code-review.md, ${r}1-thermo-nuclear-code-quality-review.md. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-01-fix" &&
     [ "$(grep -c "^Fix every finding" "$T/prompt-01-fix")" -eq 2 ]
 '
 check "after each fix all three lenses review the new commit, also the clean ones" '
@@ -646,7 +647,7 @@ check "fixes run on Codex sol at medium effort by default, builds stay on the bu
 check "ticket review findings never go to the judge" '[ ! -e "$T/prompt-01-ruling" ] && [ ! -e "$T/prompt-02-ruling" ]'
 check "timeline shows only the code review before merge" "[ \"\$(jq -rs 'map(select(.ticket == \"01\" and .outcome != \"started\") | .stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'build:0:passed review:1:findings review:2:findings review:3:clean merge:0:passed' ] && [ \"\$(jq -rs 'map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'lenses:clean proof:passed land:passed' ]"
 check "snapshot showed the loop and round while reviewing" "[ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $T/snap-review-scope-1-$M)\" = runningreview1 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-review-scope-2-$M)\" = review2 ]"
-check "the fixer gets the current review and each earlier round" "grep -qF 'Fix every finding in $E/logs/01-review-r1-code-review.md.' $T/prompt-01-fix && grep -qF 'Fix every finding in $E/logs/01-review-r2-code-review.md. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: $E/logs/01-review-r1-code-review.md.' $T/prompt-01-fix"
+check "the fixer gets the current review and each earlier round" "grep -qF 'Fix every finding in $E/logs/01-review-r1-code-review.md that must change' $T/prompt-01-fix && grep -qF 'Fix every finding in $E/logs/01-review-r2-code-review.md that must change before merge, with the smallest change that fixes its cause. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: $E/logs/01-review-r1-code-review.md.' $T/prompt-01-fix"
 check "ticket review uses the integration diff and the ticket as its spec" "grep -qFx 'Use the code-review skill on git diff integration/feat...HEAD. The spec source is the ticket $S/issues/01-t.md.' $T/prompt-01-review"
 check "the builder builds with the tdd skill and the agreed inputs" "grep -qFx 'Use the skill at $HOME/.claude/skills/tdd/SKILL.md to build the ticket $S/issues/01-t.md. The spec is $S/spec.md. The agreed seams are in the spec'\"'\"'s testing decisions. Ask no question.' $T/prompt-01-build"
 check "build and fix limit tests to their changes" "grep -qFx 'Run only the tests that you add or change. The full test suite runs in a later stage.' $T/prompt-01-build && [ \"\$(grep -Fxc 'Run only the tests that you add or change. The full test suite runs in a later stage.' $T/prompt-01-fix)\" = 2 ] && ! grep -Eq 'poteto mode|verify.sh test|tautological' $T/prompt-01-build $T/prompt-01-fix"
@@ -672,6 +673,16 @@ check "fixer must commit its changes, and its failure adds no second result to t
 setup; RV="$(for r in $(seq 1 15); do printf "review-scope/%s/%s=FINDINGS " "$M" "$r"; done)" run
 check "findings after 15 rounds fail the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + (.round|tostring)' $E/stage.json)\" = failed15 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q '15 rounds' && [ \$(git -C $T/proj log --all --format=%s | grep -c '^Fix$') = 14 ] && [ \"\$(cat $T/cnt-review-quality-claude-opus-5-5) \$(cat $T/cnt-review-tests-$M)\" = '15 15' ] && [ \"\$(jq -rs 'map(select(.ticket == \"01\" and .stage == \"review\" and .round >= 14) | (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = '14:started 14:findings 15:started 15:failed' ]"
 
+(cd "$T/proj" && "${F[@]}" retry "$S" 01) >/dev/null 2>&1
+RV="review-scope/$M/16=FINDINGS" run
+check "the round limit holds across a retry: one more review, no new fix" "[ $rc -ne 0 ] && [ \"\$(jq -r '.\"01\" | .state + (.round|tostring)' $E/stage.json)\" = failed16 ] && [ \$(git -C $T/proj log --all --format=%s | grep -c '^Fix$') = 14 ]"
+
+setup; RV="review-quality/$O/1=NITS" run
+check "a report with only optional improvements passes the ticket without a fix" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ ! -e $T/prompt-01-fix ] && [ \"\$(jq -rs 'map(select(.ticket == \"01\" and .stage == \"review\") | (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = '1:started 1:clean' ]"
+check "the run log names the report that holds optional improvements" "grep -qF 'optional improvements in $E/logs/01-review-r1-thermo-nuclear-code-quality-review.md' $T/run.log"
+setup; RV="feat-quality/$O/1=NITS" run
+check "set lenses with only optional improvements need no ruling" "[ $rc -eq 0 ] && [ ! -e $T/prompt-set-ruling ] && [ \"\$(st 01)\" = done ]"
+
 setup; RV="review-scope/$M/1=FINDINGS review-scope/$M/2=CRASH" run
 first_report="$E/logs/01-review-r1-code-review.md"
 (cd "$T/proj" && "${F[@]}" retry "$S" 01); retry_rc=$?
@@ -679,7 +690,7 @@ RV="review-scope/$M/3=FINDINGS" run
 check "retry keeps earlier ticket findings and shares them with the fixer" '
   [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] &&
   grep -qF "FINDING-$M-review-scope-r1" "$first_report" &&
-  grep -qFx "Fix every finding in $E/logs/01-review-r3-code-review.md. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: $first_report. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-01-fix" &&
+  grep -qFx "Fix every finding in $E/logs/01-review-r3-code-review.md that must change before merge, with the smallest change that fixes its cause. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: $first_report. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-01-fix" &&
   [ "$(jq -rs "map(select(.ticket == \"01\" and .stage == \"review\") | (.round|tostring) + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "1:started 1:findings 2:started 2:failed 3:started 3:findings 4:started 4:clean" ]
 '
 
@@ -693,7 +704,7 @@ done
 RV="review-scope/$M/3=FINDINGS" run
 check "retry keeps earlier findings in the report names of an older factory" '
   [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] &&
-  grep -qFx "Fix every finding in $E/logs/01-review-r3-code-review.md. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: $E/logs/01-review-r1-1.md. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-01-fix"
+  grep -qFx "Fix every finding in $E/logs/01-review-r3-code-review.md that must change before merge, with the smallest change that fixes its cause. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: $E/logs/01-review-r1-1.md. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-01-fix"
 '
 
 setup; RV="review-quality/$O/1=CRASH" run

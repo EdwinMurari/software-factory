@@ -12,8 +12,8 @@ fi
 # Upstream skills own every agent instruction. This script only picks the skill, the worktree and what counts as done.
 # Each ticket passes one review loop before it merges. Each round, three ticket lenses (code-review,
 # thermo-nuclear-code-quality-review and principle-test-behavior-not-implementation) review the same commit in parallel,
-# and one fixer gets all their findings. The loop ends when all three are clean on the same commit.
-# The builder writes code: builds, fixes, proofs and merge conflicts. The reviewer runs the spec and tests ticket lenses,
+# and one fixer gets all their findings. The loop ends when no lens has findings on the same commit.
+# The builder writes code: builds, proofs and merge conflicts; the fixer writes the review fixes. The reviewer runs the spec and tests ticket lenses,
 # the set lenses and the interrogate seats; the design reviewer runs the code quality lens. The judge rules on set lens
 # findings and runs interrogate.
 # Each role is cli:model[:effort].
@@ -193,6 +193,8 @@ skill_ref() {
 
 WRITING_TESTS="Run only the tests that you add or change. The full test suite runs in a later stage."
 READ_ONLY="Change no file. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS."
+# A lens blocks only on what must change. Optional improvements stay in its report and do not start a fix.
+LENS_VERDICT="Change no file. Approve a change that meets its spec and improves the code, even if it is not perfect. End your final message with exactly one line: VERDICT: FINDINGS if something must change before merge, VERDICT: NITS if you have only optional improvements, or VERDICT: CLEAN."
 
 # write_step ID STAGE TASK [ROUND] [LOG] [RECORD]: run the builder, or the fixer for a round, and check its worktree.
 # RECORD goes to fail.
@@ -316,13 +318,13 @@ cmd_retry() {
   fi
 }
 
-# verdict LOG: return 0 for clean, 2 for findings, or 1 for a missing or invalid verdict.
+# verdict LOG: return 0 for clean or nits, 2 for findings, or 1 for a missing or invalid verdict.
 verdict() {
   local v
   v="$(grep '^VERDICT:' "$1" 2>/dev/null || true)"
   [ "$(tail -n 1 "$1" 2>/dev/null)" = "$v" ] || return 1
   case "$v" in
-    "VERDICT: CLEAN") return 0 ;;
+    "VERDICT: CLEAN" | "VERDICT: NITS") return 0 ;;
     "VERDICT: FINDINGS") return 2 ;;
     *) return 1 ;;
   esac
@@ -354,7 +356,7 @@ read_step() {
 
 # review_loop ID: each round runs every ticket lens on the same commit. One fixer gets all findings of the round.
 review_loop() {
-  local id=$1 attempt round=0 ticket earlier="" findings log n rc
+  local id=$1 round=0 ticket earlier="" findings log n rc
   local LENS_FINDINGS=()
   # The marker is named "lenses", not "review": a review marker of the older one-reviewer factory proves only the spec
   # review, so it must not skip the three lenses.
@@ -371,7 +373,7 @@ review_loop() {
       [[ "${log##*/}" =~ ^"$id"-review-r([0-9]+)-(.+)\.log$ ]] || continue
       [[ "${BASH_REMATCH[2]}" == fix* ]] || printf '%s\t%s\n' "${BASH_REMATCH[1]}" "$log"
     done | sort -n -k1,1 -s)
-  for ((attempt = 1; attempt <= MAX_ROUNDS; attempt++)); do
+  while :; do
     round=$((round + 1))
     stage_start "$id" review "$round" \
       && lens_round "$id" review "$round" "$EVIDENCE/logs/$id-review-r$round" \
@@ -380,13 +382,13 @@ review_loop() {
       stage_end "$id" review clean "$round" && mark_passed "$id" lenses; return
     fi
     printf -v findings '%s, ' "${LENS_FINDINGS[@]}"; findings=${findings%, }
-    if [ "$attempt" -eq "$MAX_ROUNDS" ]; then
+    if [ "$round" -ge "$MAX_ROUNDS" ]; then
       fail "$id" review "findings remain after $MAX_ROUNDS rounds" "${LENS_FINDINGS[0]}" "$round"; return 1
     fi
     # The findings event ends the round and starts its fix: the run viewer draws the fix from it.
     stage_end "$id" review findings "$round" || return 1
     # The findings event is the round's result, so a failed fix goes to the stage snapshot only.
-    write_step "$id" review "Fix every finding in $findings. The ticket is $ticket and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "" snapshot-only || return 1
+    write_step "$id" review "Fix every finding in $findings that must change before merge, with the smallest change that fixes its cause. The ticket is $ticket and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "" snapshot-only || return 1
     earlier="${earlier:+$earlier, }$findings"
   done
 }
@@ -494,7 +496,7 @@ lens_round() {
     role="$(lens_role "$skill")"
     prompt="Use $(skill_ref "$role" "$skill") $task"
     [ -z "${LENS_EXTRA[$skill]:-}" ] || prompt+=$'\n'"${LENS_EXTRA[$skill]}"
-    agent "$role" "$wt" "$logp" <<<"$prompt"$'\n'"$READ_ONLY" &
+    agent "$role" "$wt" "$logp" <<<"$prompt"$'\n'"$LENS_VERDICT" &
     pids+=("$!")
     logs+=("$logp")
   done
@@ -517,6 +519,7 @@ lens_round() {
     case "$rc" in
       1) fail "$id" "$stage" "a reviewer did not end with exactly one VERDICT line" "$logp.md" "$round"; return 1 ;;
       2) LENS_FINDINGS+=("$logp.md") ;;
+      0) [ "$(tail -n 1 "$logp.md")" != "VERDICT: NITS" ] || log "$id: optional improvements in $logp.md" ;;
     esac
   done
 }
@@ -1084,8 +1087,10 @@ usage: factory run|status <ticket-set>
        factory retry <ticket-set> <id>|set...
 
 Each ticket passes one review loop before it merges. Each round, three ticket lenses review the same commit in
-parallel: code-review, thermo-nuclear-code-quality-review and principle-test-behavior-not-implementation. One fixer
-gets all their findings. The loop ends when all three are clean on the same commit, or fails after 15 rounds.
+parallel: code-review, thermo-nuclear-code-quality-review and principle-test-behavior-not-implementation. A lens
+ends with FINDINGS (something must change), NITS (only optional improvements) or CLEAN. One fixer gets the reports
+with findings. The loop ends when no lens has findings on the same commit, or fails at round 15, counted across
+retries.
 Override the roles with BUILDER (builds, proofs and merge conflicts), FIXER (review fixes), REVIEWER (the spec and tests lenses, the
 set lenses and interrogate seats), DESIGN_REVIEWER (the code quality lens) or JUDGE (lens rulings and interrogate).
 Use cli:model[:effort] for each role.

@@ -162,7 +162,8 @@ agent() {
   case "${1%%:*}" in
     claude)
       (cd "$2" && "${argv[@]}" >"$3.log" 2>&1 6>&- 7>&- 8>&-) || rc=$?
-      jq -Rr 'fromjson? | select(.type == "result") | .result // empty' "$3.log" >"$3.md" 2>/dev/null || true
+      # A background task that reports late resumes the agent, so only the last result is its final message.
+      jq -Rrn '[inputs | fromjson? | select(.type == "result") | .result // empty] | last // empty' "$3.log" >"$3.md" 2>/dev/null || true
       return "$rc" ;;
     codex) "${argv[@]}" -C "$2" -o "$3.md" - >"$3.log" 2>&1 6>&- 7>&- 8>&- ;;
   esac

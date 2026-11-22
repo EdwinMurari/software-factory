@@ -229,7 +229,9 @@ esac
   echo ok
 }; run_fake)" || exit $?
 case "$cli" in
-  claude) jq -nc --arg result "$result" '{type: "result", result: $result}' ;;
+  claude)
+    [ "${CLAUDE_EARLY_RESULT:-}" != 1 ] || jq -nc '{type: "result", result: "Waiting on a background task.\nVERDICT: FINDINGS"}'
+    jq -nc --arg result "$result" '{type: "result", result: $result}' ;;
   codex) printf '%s\n' "$result" >"$out" ;;
 esac
 X
@@ -587,6 +589,11 @@ check "each ticket lens writes its own log and report named by ticket, round and
   (for skill in code-review thermo-nuclear-code-quality-review principle-test-behavior-not-implementation; do
     [ -f "$E/logs/01-review-r1-$skill.log" ] && [ "$(tail -n 1 "$E/logs/01-review-r1-$skill.md")" = "VERDICT: CLEAN" ] || exit 1
   done)
+'
+
+setup; CLAUDE_EARLY_RESULT=1 run
+check "a Claude agent resumed by a late background task is judged by its last result" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] && [ "$(grep -c "^VERDICT:" "$E/logs/01-review-r1-thermo-nuclear-code-quality-review.md")" -eq 1 ]
 '
 
 setup; RV="review-scope/$M/1=FINDINGS review-quality/$O/1=FINDINGS review-tests/$M/2=FINDINGS" run

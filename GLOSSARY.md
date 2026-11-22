@@ -40,7 +40,7 @@ The one branch, `integration/<feature>`, that collects the tickets of a run. Eac
 _Avoid_: Staging branch, release branch
 
 **Landing**:
-Bringing the whole integration branch onto local `main` after the lenses and final proof pass. One commit marks the tickets done and adds the interrogate reports. If `main` moves after proof, the factory merges it and repeats the lenses and proof. Nothing lands when a ticket fails. Only one set lands at a time.
+Bringing the whole integration branch onto local `main` after the lenses and final proof pass. One commit marks the tickets done and adds the interrogate reports. If `main` moves after proof, the factory merges it and repeats the lenses and proof. Nothing lands when a ticket fails. Only one set lands at a time. After a landing, the factory removes the landed tickets' worktrees and merged branches. It keeps a worktree with uncommitted changes and names it. A failed or blocked set keeps all its worktrees.
 _Avoid_: Delivery, integration, merge
 
 **Final proof**:

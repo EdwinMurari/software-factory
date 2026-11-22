@@ -397,11 +397,20 @@ landing_done() {
   done
   [ "$n" -gt 0 ]
 }
+# Only a landing removes worktrees: a failed or blocked set keeps them for diagnosis. A worktree with uncommitted
+# changes is kept with its branch, and named, so cleanup never discards work.
 landing_cleanup() {
-  local id
+  local id status
   for id in $(cat "$LANDING") set; do
-    if [ -d "$WORK/$id" ]; then git -C "$MAIN" worktree remove --force "$WORK/$id" || return 1; fi
-    if git -C "$MAIN" show-ref --verify --quiet "refs/heads/$(branch_of "$id")"; then
+    if [ -d "$WORK/$id" ]; then
+      status="$(git -C "$WORK/$id" status --porcelain)" || return 1
+      if [ -n "$status" ]; then
+        log "kept $WORK/$id: it has uncommitted changes"
+      else
+        git -C "$MAIN" worktree remove "$WORK/$id" || return 1
+      fi
+    fi
+    if [ ! -d "$WORK/$id" ] && git -C "$MAIN" show-ref --verify --quiet "refs/heads/$(branch_of "$id")"; then
       git -C "$MAIN" branch -q -d "$(branch_of "$id")" || return 1
     fi
     ticket_clear "$id" || return 1
@@ -995,7 +1004,7 @@ set_land() {
   if [ "$rc" -eq 2 ]; then stage_end set land "main moved"; return 2; fi
   [ "$rc" -eq 0 ] || return 1
   heartbeat_alive set || { touch "$EVIDENCE/halt"; return 1; }
-  landing_cleanup normal >"$logp-clean.log" 2>&1 6>&- 7>&- 8>&- \
+  landing_cleanup normal 2>"$logp-clean.log" 6>&- 7>&- 8>&- \
     || { touch "$EVIDENCE/halt"; fail set land "cannot clean up completed landing" "$logp-clean.log"; return 1; }
   log "tickets $* landed on main"
 }

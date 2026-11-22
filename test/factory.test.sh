@@ -581,6 +581,32 @@ check "startup finishes cleanup of a completed landing" "[ $rc -eq 0 ] && [ ! -d
 run
 check "completed landing cleanup can be repeated" "[ $rc -eq 0 ] && [ ! -e $E/landing ] && [ \"\$(st 01)\" = done ]"
 
+echo "== worktree cleanup"
+# The main check after the fast-forward leaves work in ticket 01's worktree, so cleanup finds it dirty.
+setup
+insert_at .claude/skills/v/verify.sh 3 '[ -z "${DIRTY_WT:-}" ] || [ -z "$landed" ] || echo wip >"$DIRTY_WT/wip.txt"'
+git add -A; git commit -qm dirty
+DIRTY_WT="$T/work/proj/feat/01" run
+check "landing keeps a ticket worktree with uncommitted changes and names it" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
+  [ -f "$T/work/proj/feat/01/wip.txt" ] && git -C "$T/proj" show-ref --verify --quiet refs/heads/ticket/feat-01 &&
+  grep -qF "kept $T/work/proj/feat/01: it has uncommitted changes" "$T/run.log"
+'
+check "landing removes the clean worktrees and merged branches beside the kept one" '
+  [ ! -d "$T/work/proj/feat/02" ] && [ ! -d "$T/work/proj/feat/set" ] &&
+  [ "$(git -C "$T/proj" branch --format="%(refname:short)" --list "ticket/*" "integration/*")" = ticket/feat-01 ]
+'
+run
+check "a repeated cleanup still keeps the dirty worktree" '
+  [ "$rc" -eq 0 ] && [ -f "$T/work/proj/feat/01/wip.txt" ] && git -C "$T/proj" show-ref --verify --quiet refs/heads/ticket/feat-01
+'
+setup; FAKE=verifyfail run
+check "a failed set keeps every ticket worktree and branch" '
+  [ "$rc" -ne 0 ] && [ "$(jq -r .set.state "$E/stage.json")" = failed ] &&
+  [ -d "$T/work/proj/feat/01" ] && [ -d "$T/work/proj/feat/02" ] && [ -d "$T/work/proj/feat/set" ] &&
+  [ "$(git -C "$T/proj" branch --list "ticket/*" "integration/*" | wc -l)" -eq 3 ]
+'
+
 echo "== heartbeat after a killed factory"
 setup; rm -f "$T/nested-pid" "$T/nested-release" "$T/heartbeat-pid" "$T/heartbeat-release"
 (cd "$T/proj" && NESTED=1 HB_CAPTURE=barrier exec "${F[@]}" run "$S") >"$T/killed-factory.log" 2>&1 & runner=$!

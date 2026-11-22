@@ -17,7 +17,7 @@ The shared live backend causes two more problems:
 
 ## Solution
 
-Each verification runs the Tizen build against its own backend. That backend is built from the exact backend commit the ticket set names. It runs as a native process on the Mac, next to the verifier, with a fresh Postgres database loaded from a fixed seed.
+Each verification runs the Tizen build against its own backend. That backend is built from the exact backend commit the ticket set names. It runs as a native process on the GL502 host, outside Docker, with a fresh Postgres database loaded from a fixed seed. The Tizen verifier stays on the Mac and reaches the instance through an SSH tunnel. No backend process, Postgres or backend secret runs on the Mac.
 
 - The ticket set names the backend commit it needs.
 - The verify skill starts a backend instance at that commit, seeds it, pairs the browser automatically, drives the journeys, and then removes the instance.
@@ -30,11 +30,11 @@ Each verification runs the Tizen build against its own backend. That backend is 
 1. As the owner, I want each verification to use the backend commit the ticket set needs, so that a backend change that is not deployed can be proved before it is deployed.
 2. As the owner, I want verification to stay off the live backend, so that a factory run cannot change my watch history, watchlist or progress.
 3. As the owner, I want verification to stay off the live Postgres, so that a newer commit's migrations never change live data.
-4. As the owner, I want the verify backend to run natively on the Mac, not in Docker, so that the loop is fast and the factory needs no SSH.
+4. As the owner, I want the verify backend to run natively on GL502, not in Docker and never on the Mac, so that the loop is fast and all backend runtime stays on the server.
 5. As the owner, I want verification to start from a fixed seed, so that the same journey shows the same screens on every run.
 6. As the owner, I want the seed to contain test data only, so that no personal data is ever copied off the live service.
 7. As the owner, I want the browser to pair with the verify backend automatically, so that a verify run needs no approval from me at the admin desk.
-8. As the owner, I want the verify backend secrets kept in a file with mode 600, outside every repository and ignored by Git, so that no secret is committed or synced.
+8. As the owner, I want the verify backend to read the provider secrets where they already live on GL502, so that no secret is copied, committed or synced.
 9. As the owner, I want a clear "blocked" status when the required backend cannot run, so that I know a run is waiting on the environment, not on code.
 10. As the owner, I want a blocked run to use no review rounds, so that the 15-round limit counts only real code findings.
 11. As the owner, I want `factory status` to show which backend commit a run verified against, so that I can trust the evidence.
@@ -61,16 +61,20 @@ Each verification runs the Tizen build against its own backend. That backend is 
 ## Implementation Decisions
 
 - **Three repositories.** The backend repository owns the instance command and the seed. The Sekai Tizen repository owns the verify skill wiring. The software-factory repository owns the run states and cleanup. Backend work follows `berry-development` from the backend repository.
-- **Host.** The verify backend runs natively on the Mac. Postgres is one Homebrew service that stays running. Each instance creates its own database and drops it when it stops. GL502 and the live containers are never touched.
-- **Backend instance command.** It has two operations.
-  - `up <commit>` resolves the commit and makes a clean Git worktree at it. It builds a debug binary, or reuses the binary cached for that commit. It creates a new database, runs the migrations and loads the seed. It starts the server on a free localhost port and waits for it to report ready. It prints one line with the URL, the revision, the database name and the process ID.
+- **Host.** The verify backend runs natively on the GL502 host, outside Docker. The owner chose this on 2026-11-22 and ruled out the Mac.
+  - The host gets a Rust toolchain (rustup) and one native Postgres service. That Postgres listens only on localhost, on a port that is not 5432, and it is separate from every Postgres container.
+  - Each instance creates its own database and drops it when it stops.
+  - The live containers, the live database and the live compose project are never touched.
+  - Instance state, the shared build output and the binary cache live under the Berry state root, outside the Syncthing source folders.
+- **Reaching the instance.** The instance listens only on GL502 localhost. The verify skill on the Mac runs the instance command over SSH and opens an SSH local port forward to the instance port. The Vite proxy points at the forwarded localhost port. No instance port is open on the tailnet, so nobody can send a forged owner header to it.
+- **Backend instance command.** It runs on GL502 and has two operations.
+  - `up <commit>` resolves the commit in the GL502 backend repository and makes a clean Git worktree at it. It builds a debug binary, or reuses the binary cached for that commit. It creates a new database, runs the migrations and loads the seed. It starts the server on a free localhost port and waits for it to report ready. It prints one line with the port, the revision, the database name and the process ID.
   - `down <id>` stops the process, drops the database and removes the worktree. It also succeeds when the instance is already gone.
 - **Builds.** Builds use the debug profile. The release profile uses thin LTO with one codegen unit, and verification does not need its runtime speed. All instance builds share one Cargo target folder, so builds of nearby commits are incremental. Binaries are cached by commit. The cache has a size limit, and when it passes the limit the oldest entries are removed.
-- **Measured build cost.** These are measured on the Mac (10 cores, 24 GB) at backend commit `f8568c0`.
+- **Measured build cost.** These numbers are from the Mac (10 cores, 24 GB) at backend commit `f8568c0`. GL502 has 8 cores and 15 GB, so expect slower builds. Ticket 04 measures on GL502.
   - A cold debug build takes 97 s and 3.0 GB.
   - A rebuild after a touch of `main.rs` takes 1.5 s.
   - A rebuild after a touch of `playback.rs` takes 4.9 s.
-  - A real edit is not measured. The guess is 10 to 30 s.
 - **Revision.** The running instance reports the commit it was built from. The verify skill compares it with the commit the ticket set names. A mismatch stops verification.
 - **Seed.** The seed is test data that the backend repository owns, and it carries a version.
   - One owner.
@@ -80,8 +84,8 @@ Each verification runs the Tizen build against its own backend. That backend is 
   - No live data is copied.
 - **Pairing.** The verify skill approves its own pairing code against the local instance. It sends the owner login header that the admin path checks, and it uses a verify-only pairing admin token. Live pairing is not changed.
 - **Secrets.**
-  - The verify instance reads TMDB, indexer manifest, Real-Debrid and LLM gateway secrets from one file on the Mac. The file has mode 600, sits outside every repository and is ignored by Git.
-  - The signing, encryption and pairing keys are generated for verification only. They are not the live keys.
+  - The verify instance reads the TMDB, indexer manifest, Real-Debrid and LLM gateway secrets from the existing secret files on GL502. Nothing is copied.
+  - The signing, encryption and pairing keys are generated for verification only, on GL502, in a state folder with mode 700. They are not the live keys.
   - Live tokens never work against the verify instance, and verify tokens never work against live.
 - **Ticket set input.** A ticket set can state the backend commit it needs, as a line in its spec. If no commit is stated, the factory pins the backend `main` commit when the run starts and records it. The commit is stored with the run, so a retry verifies against the same commit.
 - **Verify skill.**
@@ -124,7 +128,7 @@ Each verification runs the Tizen build against its own backend. That backend is 
 ## Out of Scope
 
 - Deploying any backend commit to GL502, or changing the live containers.
-- Installing a Rust or Postgres toolchain on GL502.
+- Running any backend process, Postgres or backend secret on the Mac.
 - Copying or snapshotting the live database.
 - Verifying AVPlay, HDR, codecs or Tizen APIs. These still need the S95F.
 - A separate Real-Debrid account for verification.
@@ -132,7 +136,8 @@ Each verification runs the Tizen build against its own backend. That backend is 
 
 ## Further Notes
 
-- **Prerequisite decision.** The Mac backend checkout is at `f8568c0`, and GL502 is at `dbb9a47`. The two histories have diverged. The instance command resolves commits in the Mac checkout, so the histories must agree before the backend tickets start. This needs a separate decision from the owner, and nothing in Git is reset without approval.
+- **History reconciled.** On 2026-11-22 the Mac commits were replayed onto GL502 `main` and pushed. The two checkouts and the bare remote now share `main` (`65e55d8`). See backend ticket 01.
+- **Host change.** The first version of this spec put the instance on the Mac. On 2026-11-22 the owner moved it to GL502 native. A partial Mac attempt was removed: Homebrew Postgres was uninstalled and the copied secrets file was deleted.
 - **Pending ticket.** Source Review ticket 01 is still open. Its last code finding is fixed in `fb89ab3`. Its live captures wait for this work. Its round count is above the limit, so its retry needs a round reset.
 - **Unknown.** It is not verified that the Real-Debrid and indexer paths work with an empty database. The compose file suggests they do, because those credentials come from secret files.
 
@@ -142,8 +147,8 @@ One factory run covers one repository, so the tickets live in three ticket sets 
 
 | Order | Repository | Ticket | Blocked by |
 | --- | --- | --- | --- |
-| 1 | sekai-backend | 01 Reconcile the Mac backend history with GL502 (ready-for-human) | None |
-| 2 | sekai-backend | 02 Start a pinned backend instance on the Mac | backend 01 |
+| 1 | sekai-backend | 01 Reconcile the Mac backend history with GL502 (done) | None |
+| 2 | sekai-backend | 02 Start a pinned backend instance on GL502 | backend 01 |
 | 3 | sekai-backend | 03 Seed the instance and pair without the admin desk | backend 02 |
 | 4 | sekai-backend | 04 Reuse builds across pinned instances | backend 02 |
 | 5 | software-factory | 01 Stop a run as blocked when its environment is not ready | None |

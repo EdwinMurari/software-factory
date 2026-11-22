@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] After a landing, each landed ticket's worktree is removed and its merged branch is deleted
 - [ ] A failed or blocked set keeps every worktree and branch

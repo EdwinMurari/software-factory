@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] The verify skill contract has a distinct exit code for "blocked", with the reason on its last line, and the README documents it
 - [ ] A verify step that exits with that code leaves the run blocked with the reason, adds no review round and starts no fixer

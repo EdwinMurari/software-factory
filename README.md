@@ -57,6 +57,16 @@ AGENT_MEMORY_MAX=8G                          # optional
 
 The memory cap needs a systemd user manager and cgroup v2. Each agent then runs in its own scope with swap off. If `systemd-run` is missing, the factory logs one message and runs with no cap.
 
+When a verify skill command cannot start what it needs, such as a pinned backend instance, it exits with code `75` and prints the exact reason as its last line. The builder then ends its proof with the line `BLOCKED: <reason>`. The factory records the set as `blocked` with that reason. A blocked set counts no lens round and starts no fix. `factory status` shows `set: blocked at proof: <reason>` and exits 1. After you fix the environment, `factory retry .scratch/<feature> set` resumes the set at the proof.
+
+A project with a backend names its backend checkout in `.factory.env`:
+
+```sh
+BACKEND_REPO=/Users/me/Projects/backend
+```
+
+A ticket set can name the backend commit it needs with a line in its spec, such as `**Backend commit:** dbb9a47`. If the spec names none and `BACKEND_REPO` is set, the factory pins the backend `main` commit when the run starts. The factory records the commit in `factory/backend-commit` and `run.json`, passes it to agents and the verify skill in `BACKEND_COMMIT`, and `factory status` shows it. A later run or retry uses the recorded commit, not a newer `main`. A project with no backend gets no `BACKEND_COMMIT`.
+
 ## 5. Run
 
 Start from the project's clean main checkout:

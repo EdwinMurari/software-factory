@@ -252,7 +252,10 @@ result="$(run_fake() {
     [ "${FAKE:-}" != verifyfail ] || exit 1
     [ -z "${PROOF_FAIL_AFTER_CORRECT:-}" ] || [ ! -f lint-rule.txt ] || exit 1
     verify="$(sed -n 's/^.* Run \(.*\) test one time, in full\..*$/\1/p' <<<"$p")"
-    "$verify" test || exit 1
+    # A blocked verify skill is reported as the prompt asks: its last line on a BLOCKED line.
+    verify_out="$("$verify" test)"; verify_rc=$?
+    if [ "$verify_rc" -eq 75 ] && grep -q 'exits with code 75' <<<"$p"; then printf 'BLOCKED: %s\n' "$(tail -n 1 <<<"$verify_out")"; return; fi
+    [ "$verify_rc" -eq 0 ] || exit 1
     if [ "${VERIFY_FIX:-}" = detached ]; then
       git switch -q --detach && echo detached >proof-worker.txt &&
         git add proof-worker.txt && git commit -qm 'Detached proof' || exit 1
@@ -1105,6 +1108,53 @@ git add -A; git commit -qm other; mkdir -p "$E"; printf "*\n" >"$E/.gitignore"; 
 run .scratch/other
 check "another ticket set lands while this set's merge lock is held" "[ $rc -eq 0 ] && grep -q 'Status:\*\* done' $T/proj/.scratch/other/issues/01-o.md"
 flock -u 7; exec 7>&-
+
+echo "== blocked environment and the pinned backend commit"
+# blocked_setup [SPEC_LINE]: a verify skill that records the backend commit it gets and exits blocked until env-ready exists.
+blocked_setup() {
+  setup; rm -f "$T/backend-commits" "$T/env-ready"
+  insert_at .claude/skills/v/verify.sh 2 'if [ "$1" = test ]; then echo "${BACKEND_COMMIT:-none}" >>"$FAKE_STATE/backend-commits"; [ -e "$FAKE_STATE/env-ready" ] || { echo "starting the backend instance"; echo "backend instance did not start: health timeout"; exit 75; }; fi'
+  [ -z "${1:-}" ] || printf '%s\n' "$1" >>.scratch/feat/spec.md
+  git add -A; git commit -qm blocked
+}
+blocked_setup
+run
+(cd "$T/proj" && "${F[@]}" status "$S") >"$T/status.log" 2>&1; status_rc=$?
+check "a blocked verify step leaves the set blocked with the exact reason" '
+  [ "$rc" -ne 0 ] && [ "$(jq -r ".set | .state + \": \" + .stage + \": \" + .reason" "$E/stage.json")" = "blocked: proof: backend instance did not start: health timeout" ] &&
+  [ "$(st 01)$(st 02)" = ready-for-agentready-for-agent ] && [ ! -f "$E/halt" ]
+'
+check "a blocked verify step adds no lens round and starts no fixer" '
+  [ "$(jq -rs "map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "lenses:clean proof:blocked" ] &&
+  [ ! -e "$T/prompt-set-fix" ] && [ "$(wc -l <"$T/head-feat-scope")" -eq 1 ]
+'
+check "status shows the blocked reason" "[ $status_rc -eq 1 ] && grep -qx 'set: blocked at proof: backend instance did not start: health timeout' $T/status.log"
+check "a project with no backend gives the verify skill no backend commit" "[ \"\$(sort -u $T/backend-commits)\" = none ] && ! grep -q 'backend commit' $T/status.log"
+touch "$T/env-ready"
+(cd "$T/proj" && "${F[@]}" retry "$S" set); retry_rc=$?
+run
+check "retry resumes a blocked set at the proof without a new lens round" '
+  [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
+  [ "$(wc -l <"$T/prove.log")" -eq 2 ] && [ "$(wc -l <"$T/head-feat-scope")" -eq 1 ]
+'
+
+blocked_setup '**Backend commit:** `dbb9a47`'
+run
+(cd "$T/proj" && "${F[@]}" status "$S") >"$T/status.log" 2>&1
+check "the backend commit that the spec names goes to the verify skill and status" "[ \"\$(cat $T/backend-commits)\" = dbb9a47 ] && grep -qx 'backend commit: dbb9a47' $T/status.log && [ \"\$(jq -r .backend_commit $E/run.json)\" = dbb9a47 ]"
+
+blocked_setup
+git init -q -b main "$T/backend" && git -C "$T/backend" commit -q --allow-empty -m one
+pinned="$(git -C "$T/backend" rev-parse main)"
+echo "BACKEND_REPO=$T/backend" >>.factory.env; git add -A; git commit -qm backend
+run
+(cd "$T/proj" && "${F[@]}" status "$S") >"$T/status.log" 2>&1
+check "a spec with no backend commit pins backend main when the run starts" "[ \"\$(cat $T/backend-commits)\" = $pinned ] && grep -qx 'backend commit: $pinned' $T/status.log"
+git -C "$T/backend" commit -q --allow-empty -m two
+touch "$T/env-ready"
+(cd "$T/proj" && "${F[@]}" retry "$S" set); run
+check "a retry verifies against the recorded commit, not the newer backend main" "[ $rc -eq 0 ] && [ \"\$(sort -u $T/backend-commits)\" = $pinned ] && [ \$(wc -l <$T/backend-commits) = 2 ]"
+rm -rf "$T/backend"
 
 echo "== concurrent ticket sets protect main"
 setup; rm -f "$T/verified-feat" "$T/verified-other" "$T/main-check" "$T/release-main" "$T/feat.rc" "$T/other.rc"

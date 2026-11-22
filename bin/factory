@@ -7,7 +7,7 @@ fi
 # The software factory: build the ready tickets of a ticket set and merge them into one integration branch, review it,
 # prove that branch, and land it on local main in one fast-forward.
 #   factory run .scratch/<feature>      (run in the project's main checkout; a Syncthing copy of a Berry project runs on Berry)
-#   factory status .scratch/<feature>   exit 0: every ticket done; 1: a ticket or a set stage failed, or the set is halted; 3: work remains
+#   factory status .scratch/<feature>   exit 0: every ticket done; 1: a ticket or a set stage failed or is blocked, or the set is halted; 3: work remains
 #   factory retry .scratch/<feature> <id>|set...
 # Upstream skills own every agent instruction. This script only picks the skill, the worktree and what counts as done.
 # A built ticket merges without a review. After all tickets merge, the set lenses review the whole change in parallel,
@@ -32,6 +32,8 @@ REVIEWER="${REVIEWER:-codex:gpt-6.1-sol:medium}"
 DESIGN_REVIEWER="${DESIGN_REVIEWER:-claude:claude-opus-5-5:high}"
 JUDGE="${JUDGE:-claude:claude-opus-5-5:medium}"
 HEARTBEAT_SECS="${HEARTBEAT_SECS:-10}"
+# A verify skill command exits with this code when its environment is not ready. Its last output line is the reason.
+VERIFY_BLOCKED_EXIT=75
 MEM_MIN_KIB="${MEM_MIN_KIB:-2097152}"      # a new ticket waits while free memory is under 2 GiB, unless nothing runs
 MEM_POLL_SECS="${MEM_POLL_SECS:-5}"
 MEMINFO="${MEMINFO:-/proc/meminfo}"
@@ -82,7 +84,9 @@ is_ready() { local d; [ "$(status_of "$1")" = ready-for-agent ] || return 1; for
 atomic() { local tmp="$1.tmp.$$"; cat >"$tmp" && mv -f "$tmp" "$1"; }
 run_state() { # STATUS: whether this run is running or stopped
   jq -n --arg s "$1" --arg started "$STARTED" --arg pid "$$" --arg halt "$([ -f "$EVIDENCE/halt" ] && echo true || echo false)" \
-    '{status: $s, started: $started, pid: ($pid | tonumber), halted: ($halt == "true")}' | atomic "$EVIDENCE/run.json"
+    --arg backend "$BACKEND_COMMIT" \
+    '{status: $s, started: $started, pid: ($pid | tonumber), halted: ($halt == "true"),
+      backend_commit: (if $backend == "" then null else $backend end)}' | atomic "$EVIDENCE/run.json"
 }
 # ticket_state ID STATE STAGE ROUND REASON LOG: rewrite that ticket's entry in the stage snapshot.
 # Tickets run in parallel, so every snapshot update takes the evidence lock.
@@ -121,6 +125,16 @@ fail() { # ID STAGE REASON LOG [ROUND]
   ticket_state "$1" failed "$2" "${5:-0}" "$3" "${4:-}" || rc=1
   timeline "$1" "$2" "${5:-0}" failed || rc=1
   log "$1 failed: $3"; [ "$rc" -eq 0 ] || log "$1: could not record the failure in the evidence"
+  return 0
+}
+
+# block ID STAGE REASON LOG [ROUND]: the stage waits on its environment, not on code. Like a failure it needs a retry,
+# but it counts no round and starts no fixer.
+block() {
+  local rc=0
+  ticket_state "$1" blocked "$2" "${5:-0}" "$3" "${4:-}" || rc=1
+  timeline "$1" "$2" "${5:-0}" blocked || rc=1
+  log "$1 blocked: $3"; [ "$rc" -eq 0 ] || log "$1: could not record the block in the evidence"
   return 0
 }
 
@@ -324,10 +338,14 @@ write_step() {
     fix_skill="Read $FIX_SKILL and follow it."$'\n'
     fix_report=$'\n'"Keep your final message short: one line for each finding, on what you changed or why the finding is wrong."
   fi
-  agent "$BUILDER" "$WORK/$id" "$logp" "$EVIDENCE/sessions/$id" <<PROMPT || { fail "$id" "$stage" "$who exited non-zero" "$logp.log" "$round"; return 1; }
+  local rc=0 last
+  agent "$BUILDER" "$WORK/$id" "$logp" "$EVIDENCE/sessions/$id" <<PROMPT || rc=$?
 $fix_skill$3
 Work only in this worktree, on branch $(branch_of "$id"). Commit your work and make $VERIFY check pass. Do not push, touch main or other worktrees, or edit a ticket's Status line.$test_scope$fix_report
 PROMPT
+  last="$(tail -n 1 "$logp.md" 2>/dev/null || true)"
+  if [[ "$last" == "BLOCKED: "?* ]]; then block "$id" "$stage" "${last#BLOCKED: }" "$logp.md" "$round"; return 1; fi
+  [ "$rc" -eq 0 ] || { fail "$id" "$stage" "$who exited non-zero" "$logp.log" "$round"; return 1; }
   settled "$id" "$stage" "$logp" "$round" || return 1
   if [ "$round" -ne 0 ] && [ "$(git -C "$WORK/$id" rev-parse HEAD)" = "$before" ]; then
     fail "$id" "$stage" "fixer made no commit" "$logp.log" "$round"; return 1
@@ -428,7 +446,7 @@ cmd_retry() {
   flock -n 8 || die "$FEATURE already has a run in progress"
   local id
   for id in "$@"; do
-    [ "$(snap_state "$id")" = failed ] || die "$id is not a failed ticket or set stage"
+    case "$(snap_state "$id")" in failed|blocked) ;; *) die "$id is not a failed or blocked ticket or set stage" ;; esac
   done
   for id in "$@"; do
     if [ "$id" = set ]; then landing_recover retry || die "cannot recover the landing"; fi
@@ -737,7 +755,8 @@ set_proof() {
   clean_proof_seats || { fail set proof "cannot remove earlier interrogate seat worktrees"; return 1; }
 
   if ! marker_passed set verify; then
-    write_step set proof "Prove the ticket set on a real instance with the verify skill at $VERIFY_SKILL/SKILL.md, run from this worktree. Run $VERIFY test one time, in full. If anything fails, fix it, then prove it again. The spec is $SET/spec.md and the tickets are in $SET/issues. Do not deploy, release or push." || return 1
+    write_step set proof "Prove the ticket set on a real instance with the verify skill at $VERIFY_SKILL/SKILL.md, run from this worktree. Run $VERIFY test one time, in full. If anything fails, fix it, then prove it again. The spec is $SET/spec.md and the tickets are in $SET/issues. Do not deploy, release or push.${BACKEND_COMMIT:+ The verify skill gets the backend commit $BACKEND_COMMIT in BACKEND_COMMIT.}
+If a verify skill command exits with code $VERIFY_BLOCKED_EXIT, its environment is not ready and no code change can help: stop, change nothing for it, and end your final message with exactly one line: BLOCKED: <the last line that the command printed>." || return 1
     mark_passed set verify || return 1
     if ! marker_passed set lenses; then
       stage_end set proof changed || return 1
@@ -1086,6 +1105,9 @@ preflight() {
          || die "$VERIFY_SKILL is not committed on main, so worktrees would lack it. Commit it first (or point VERIFY_SKILL at an absolute path outside the repo)" ;;
   esac
   VERIFY="$VERIFY_SKILL/verify.sh"   # relative, so it resolves inside each worktree
+  # BACKEND_REPO: the backend checkout whose main the run pins when the spec names no backend commit.
+  BACKEND_REPO="$(sed -n -E 's/^[[:space:]]*BACKEND_REPO=["'\'']?([^"'\'']*)["'\'']?[[:space:]]*$/\1/p' "$MAIN/.factory.env" | tail -1)"
+  case "$BACKEND_REPO" in ""|/*) ;; *) BACKEND_REPO="$MAIN/$BACKEND_REPO" ;; esac
   local role skill lens_cli judge_cli="${JUDGE%%:*}"
   for role in "$BUILDER" "$REVIEWER" "$DESIGN_REVIEWER" "$JUDGE"; do command -v "${role%%:*}" >/dev/null || die "${role%%:*} CLI not found"; done
   for skill in "${LENS_SKILLS[@]}"; do
@@ -1113,6 +1135,22 @@ unlisted_checkout() {
   local host; host="$(host_dir)"
   [ -d "$host" ] || return 1
   case "$MAIN/" in "$host"/*) return 1 ;; esac
+}
+
+# pin_backend: set and export BACKEND_COMMIT, the backend commit the verify skill runs against, and record it.
+# The spec's "Backend commit:" line wins. Else the commit recorded by an earlier run, so a retry verifies the same commit.
+# Else the backend main of BACKEND_REPO now. A project with neither has no backend commit.
+pin_backend() {
+  local recorded="$EVIDENCE/backend-commit"
+  BACKEND_COMMIT="$(sed -n -E '/^\**[Bb]ackend commit:\**[[:space:]]*`?([0-9A-Fa-f]{7,40})`?[[:space:]]*$/{s//\1/p;q;}' "$SPEC")"
+  [ -n "$BACKEND_COMMIT" ] || [ ! -f "$recorded" ] || BACKEND_COMMIT="$(cat "$recorded")"
+  if [ -z "$BACKEND_COMMIT" ] && [ -n "$BACKEND_REPO" ]; then
+    BACKEND_COMMIT="$(git -C "$BACKEND_REPO" rev-parse --verify --quiet 'main^{commit}')" \
+      || die "cannot read the main commit of BACKEND_REPO $BACKEND_REPO"
+  fi
+  [ -n "$BACKEND_COMMIT" ] || return 0
+  printf '%s\n' "$BACKEND_COMMIT" | atomic "$recorded" || die "cannot record the backend commit"
+  export BACKEND_COMMIT
 }
 
 # synced_copy: MAIN is inside a Syncthing folder (marked by .stfolder) but not inside Berry's project root.
@@ -1157,16 +1195,17 @@ next_ready() {
     if is_ready "$c"; then echo "$c"; return; fi
   done
 }
-# set_ready: no ticket failed, at least one is merged, and the set stages have not failed. Nothing else is running.
+# set_ready: no ticket failed or is blocked, at least one is merged, and the set stages have not failed. Nothing else is running.
 set_ready() {
   local c merged=0
   [ "$FAILED" -eq 0 ] && [ ! -f "$EVIDENCE/halt" ] && [ -z "$(snap_state set)" ] || return 1
   for c in $(ids); do
-    case "$(snap_state "$c")" in failed) return 1 ;; merged) merged=1 ;; esac
+    case "$(snap_state "$c")" in failed|blocked) return 1 ;; merged) merged=1 ;; esac
   done
   [ "$merged" -eq 1 ]
 }
-any_failed() { local c; for c in $(ids) set; do [ "$(snap_state "$c" 2>/dev/null)" != failed ] || return 0; done; return 1; }
+# any_failed: a ticket or the set failed or is blocked, so it waits on a retry.
+any_failed() { local c; for c in $(ids) set; do case "$(snap_state "$c" 2>/dev/null)" in failed|blocked) return 0 ;; esac; done; return 1; }
 start_job() {
   if [ "$1" = set ]; then ticket_state set running merge 0 || return 1; ( set_job ) &
   else ticket_state "$1" running build 0 || return 1; ( ticket_job "$1" ) &
@@ -1223,6 +1262,7 @@ cmd_run() {
   exec 8>"$EVIDENCE/run.lock"
   flock -n 8 || die "$FEATURE already has a run in progress"
 
+  BACKEND_COMMIT=""; pin_backend
   # A ticket or set still marked running belongs to a run that ended without recording its outcome: it failed.
   local c state
   state="$(snap_state set)" || die "cannot read $EVIDENCE/stage.json"
@@ -1296,6 +1336,8 @@ state_line() {
     line="failed at $(jq -r --arg id "$1" '.[$id] | "\(.stage)" + (if .round > 0 then ", round \(.round)" else "" end) + ": \(.reason // "no reason recorded")" + (if .log then " (log: \(.log))" else "" end)' <<<"$snap")"; failed=1
   elif [ "$st" = merged ]; then
     line="merged into $INTEGRATION, waits for the set to land"
+  elif [ "$st" = blocked ]; then
+    line="blocked at $(jq -r --arg id "$1" '.[$id] | "\(.stage): \(.reason // "no reason recorded")"' <<<"$snap")"; failed=1
   else
     return 1
   fi
@@ -1314,6 +1356,7 @@ cmd_status() {
   echo "ticket set $FEATURE: run $runstate$halted"
   local reset
   if [ "$alive" -eq 1 ] && reset="$(limit_until)"; then echo "waiting for the Claude usage limit to reset at $(aest "$reset")"; fi
+  [ ! -f "$EVIDENCE/backend-commit" ] || echo "backend commit: $(cat "$EVIDENCE/backend-commit")"
   for c in $(ids); do
     total=$((total + 1))
     is_done "$c" && continue
@@ -1326,7 +1369,7 @@ cmd_status() {
         is_done "$d" && continue
         case "$(jq -r --arg id "$d" '.[$id].state // empty' <<<"$snap")" in
           merged) continue ;;
-          failed) d="$d (failed)" ;;
+          failed|blocked) d="$d ($(jq -r --arg id "$d" '.[$id].state' <<<"$snap"))" ;;
         esac
         blockers="${blockers:+$blockers, }$d"
       done

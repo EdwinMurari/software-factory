@@ -682,8 +682,8 @@ grep '^Use ' "$T/prompt-01-review-scope" >"$T/scopes"
 check "the first four ticket rounds review the whole change, and a later round only the fix before it" '
   [ "$rc" -ne 0 ] && [ "$(wc -l <"$T/scopes")" -eq 6 ] &&
     [ "$(grep -c "^Use the code-review skill on git diff integration/feat\.\.\.HEAD\. The spec source" "$T/scopes")" -eq 4 ] &&
-    grep -qF "Use the code-review skill on git diff $(sed -n 4p "$T/head-01-review-scope")..HEAD, the fix for the earlier findings. $whole integration/feat...HEAD. " <(sed -n 5p "$T/scopes") &&
-    grep -qF "Use the code-review skill on git diff $(sed -n 5p "$T/head-01-review-scope")..HEAD, the fix for the earlier findings. $whole integration/feat...HEAD. " <(sed -n 6p "$T/scopes")
+    grep -qF "Use the code-review skill on git diff $(sed -n 4p "$T/head-01-review-scope")..HEAD, the fix for $E/logs/01-review-r4-ruling.md. $whole integration/feat...HEAD. " <(sed -n 5p "$T/scopes") &&
+    grep -qF "Use the code-review skill on git diff $(sed -n 5p "$T/head-01-review-scope")..HEAD, the fix for $E/logs/01-review-r5-ruling.md. $whole integration/feat...HEAD. " <(sed -n 6p "$T/scopes")
 '
 (cd "$T/proj" && "${F[@]}" retry "$S" 01) >/dev/null 2>&1
 run
@@ -696,8 +696,8 @@ grep '^Use ' "$T/prompt-feat-scope" >"$T/scopes"
 check "the first four set rounds review the whole change, and a later round only the fix before it" '
   [ "$rc" -eq 0 ] && [ "$(wc -l <"$T/scopes")" -eq 6 ] &&
     [ "$(grep -c "^Use the code-review skill to review git diff main\.\.\.HEAD\. Report on" "$T/scopes")" -eq 4 ] &&
-    grep -qF "Use the code-review skill to review git diff $(sed -n 4p "$T/head-feat-scope")..HEAD, the fix for the earlier findings. $whole main...HEAD. " <(sed -n 5p "$T/scopes") &&
-    grep -qF "Use the code-review skill to review git diff $(sed -n 5p "$T/head-feat-scope")..HEAD, the fix for the earlier findings. $whole main...HEAD. " <(sed -n 6p "$T/scopes")
+    grep -qF "Use the code-review skill to review git diff $(sed -n 4p "$T/head-feat-scope")..HEAD, the fix for $E/logs/set-lenses/000004/ruling.md. $whole main...HEAD. " <(sed -n 5p "$T/scopes") &&
+    grep -qF "Use the code-review skill to review git diff $(sed -n 5p "$T/head-feat-scope")..HEAD, the fix for $E/logs/set-lenses/000005/ruling.md. $whole main...HEAD. " <(sed -n 6p "$T/scopes")
 '
 
 setup; RV="review-scope/$M/1=EDIT" run
@@ -740,6 +740,7 @@ check "retry keeps earlier ticket findings and shares them with the fixer" '
   [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] &&
   grep -qF "FINDING-$M-review-scope-r1" "$first_report" &&
   grep -qFx "Fix every finding in the ## Fix section of $E/logs/01-review-r3-ruling.md. Where a finding names a wider defect, fix every case of it in the change. The findings are in $E/logs/01-review-r3-code-review.md. The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: $first_report, $E/logs/01-review-r1-ruling.md. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-01-fix" &&
+  grep -qFx "Use the code-review skill on git diff integration/feat...HEAD. The spec source is the ticket $S/issues/01-t.md. Earlier rulings: $E/logs/01-review-r1-ruling.md." "$T/prompt-01-review-scope" &&
   [ "$(jq -rs "map(select(.ticket == \"01\" and .stage == \"review\") | (.round|tostring) + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "1:started 1:findings 2:started 2:failed 3:started 3:findings 4:started 4:clean" ]
 '
 

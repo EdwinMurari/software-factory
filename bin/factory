@@ -358,13 +358,14 @@ read_step() {
   return "$rc"
 }
 
-# review_scope ROUND BASE WHOLE: the diff that a lens round reviews. BASE is the commit that the round before it
-# reviewed in this run. A run that does not know it, such as a retry, starts with a review of the whole change.
+# review_scope ROUND BASE RULING WHOLE: the diff that a lens round reviews. BASE is the commit that the round before it
+# reviewed in this run, and RULING is the ruling that its fix answers, so the lenses can check the fix against its list.
+# A run that does not know them, such as a retry, starts with a review of the whole change.
 review_scope() {
   if [ "$1" -gt "$FULL_ROUNDS" ] && [ -n "$2" ]; then
-    echo "git diff $2..HEAD, the fix for the earlier findings. The whole change is git diff $3"
+    echo "git diff $2..HEAD, the fix for $3. The whole change is git diff $4"
   else
-    echo "git diff $3"
+    echo "git diff $4"
   fi
 }
 
@@ -376,7 +377,7 @@ fix_task() {
 # review_loop ID: each round runs every ticket lens on the same commit. The judge rules on the findings of the round,
 # and one fixer gets the ruling.
 review_loop() {
-  local id=$1 round=0 ticket specs earlier="" rulings="" findings ruling reviewed="" log n rc
+  local id=$1 round=0 ticket specs earlier="" rulings="" findings ruling="" reviewed="" log n rc
   local LENS_FINDINGS=()
   # The marker is named "lenses", not "review": a review marker of the older one-reviewer factory proves only the spec
   # review, so it must not skip the three lenses.
@@ -384,34 +385,38 @@ review_loop() {
   ticket="$(rel_file "$id")"
   specs="The ticket is $ticket and the spec is $SET/spec.md."
   # A retry continues the round numbers and keeps the earlier rulings and reports with findings.
+  # The ruling of a round comes after its reports, as in the loop below.
   # Every reviewer log on disk counts, whatever its name after the round, so reports
   # of an older factory version (one reviewer, "-rN-1") stay in the history.
-  while IFS=$'\t' read -r n log; do
+  while IFS=$'\t' read -r n _ log; do
     [ "$n" -le "$round" ] || round=$n
     rc=0; verdict "${log%.log}.md" || rc=$?
     if [ "$rc" -ne 1 ] && [[ "$log" == *-ruling.log ]]; then rulings="${rulings:+$rulings, }${log%.log}.md"; fi
     if [ "$rc" -eq 2 ]; then earlier="${earlier:+$earlier, }${log%.log}.md"; fi
   done < <(for log in "$EVIDENCE/logs/$id-review-r"*-*.log; do
       [[ "${log##*/}" =~ ^"$id"-review-r([0-9]+)-(.+)\.log$ ]] || continue
-      [[ "${BASH_REMATCH[2]}" == fix* ]] || printf '%s\t%s\n' "${BASH_REMATCH[1]}" "$log"
-    done | sort -n -k1,1 -s)
+      case "${BASH_REMATCH[2]}" in
+        fix*) ;;
+        ruling) printf '%s\t1\t%s\n' "${BASH_REMATCH[1]}" "$log" ;;
+        *) printf '%s\t0\t%s\n' "${BASH_REMATCH[1]}" "$log" ;;
+      esac
+    done | sort -n -k1,1 -k2,2 -s)
   while :; do
     round=$((round + 1))
     stage_start "$id" review "$round" \
       && lens_round "$id" review "$round" "$EVIDENCE/logs/$id-review-r$round" \
-        "on $(review_scope "$round" "$reviewed" "$INTEGRATION...HEAD"). The spec source is the ticket $ticket. Earlier rulings: ${rulings:-none}." \
+        "on $(review_scope "$round" "$reviewed" "$ruling" "$INTEGRATION...HEAD"). The spec source is the ticket $ticket. Earlier rulings: ${rulings:-none}." \
         "${TICKET_LENS_SKILLS[@]}" || return 1
     rc=0
-    ruling="$EVIDENCE/logs/$id-review-r$round-ruling"
+    ruling="$EVIDENCE/logs/$id-review-r$round-ruling.md"
     if [ "${#LENS_FINDINGS[@]}" -gt 0 ]; then
       printf -v findings '%s, ' "${LENS_FINDINGS[@]}"; findings=${findings%, }
-      rule_on_findings "$id" review "$INTEGRATION...HEAD" "$specs" "$findings" "$rulings" "$ruling" "$round" || rc=$?
+      rule_on_findings "$id" review "$INTEGRATION...HEAD" "$specs" "$findings" "$rulings" "${ruling%.md}" "$round" || rc=$?
       [ "$rc" -ne 1 ] || return 1
     fi
     if [ "$rc" -eq 0 ]; then
       stage_end "$id" review clean "$round" && mark_passed "$id" lenses; return
     fi
-    ruling+=.md
     if [ "$round" -ge "$MAX_ROUNDS" ]; then
       fail "$id" review "findings remain after $MAX_ROUNDS rounds" "$ruling" "$round"; return 1
     fi
@@ -588,7 +593,7 @@ report_dir() {
 }
 
 set_lenses() {
-  local attempt round rc findings logs_dir ruling report earlier="" rulings="" reviewed=""
+  local attempt round rc findings logs_dir ruling="" report earlier="" rulings="" reviewed=""
   local specs="The spec is $SET/spec.md and the tickets are in $SET/issues."
   local LENS_FINDINGS=()
   marker_passed set lenses && return 0
@@ -610,7 +615,7 @@ set_lenses() {
     round=$((10#${logs_dir##*/}))
     stage_start set lenses "$round" \
       && lens_round set lenses "$round" "$logs_dir/r$round" \
-        "to review $(review_scope "$round" "$reviewed" main...HEAD). Report on the code that the diff changes and on behaviour that the spec requires. $specs Earlier rulings: ${rulings:-none}." \
+        "to review $(review_scope "$round" "$reviewed" "$ruling" main...HEAD). Report on the code that the diff changes and on behaviour that the spec requires. $specs Earlier rulings: ${rulings:-none}." \
         "${LENS_SKILLS[@]}" || return 1
     rc=0
     ruling="$logs_dir/ruling.md"

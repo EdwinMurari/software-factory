@@ -12,9 +12,10 @@ fi
 # Upstream skills own every agent instruction. This script only picks the skill, the worktree and what counts as done.
 # Each ticket passes one review loop before it merges. Each round, three ticket lenses (code-review,
 # thermo-nuclear-code-quality-review and principle-test-behavior-not-implementation) review the same commit in parallel,
-# and one fixer gets all their findings. The loop ends when no lens has findings on the same commit.
+# the judge rules on their findings and one fixer gets the ruling. The loop ends when a round leaves nothing to fix.
+# The first 4 rounds review the whole change; a later round reviews only the fix of the round before it.
 # The builder writes code: builds, proofs and merge conflicts; the fixer writes the review fixes. The reviewer runs the spec and tests ticket lenses,
-# the set lenses and the interrogate seats; the design reviewer runs the code quality lens. The judge rules on set lens
+# the set lenses and the interrogate seats; the design reviewer runs the code quality lens. The judge rules on lens
 # findings and runs interrogate.
 # Each role is cli:model[:effort].
 set -euo pipefail
@@ -31,6 +32,8 @@ MEM_MIN_KIB="${MEM_MIN_KIB:-2097152}"      # a new ticket waits while free memor
 MEM_POLL_SECS="${MEM_POLL_SECS:-5}"
 MEMINFO="${MEMINFO:-/proc/meminfo}"
 MAX_ROUNDS=15
+# The lenses review the whole change in the first rounds. A later round reviews only the fix of the round before it.
+FULL_ROUNDS=4
 # Each ticket round runs these lenses on the ticket branch.
 TICKET_LENS_SKILLS=(
   code-review
@@ -195,7 +198,7 @@ skill_ref() {
 WRITING_TESTS="Run only the tests that you add or change. The full test suite runs in a later stage."
 READ_ONLY="Change no file. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS."
 # A lens blocks only on what must change. Optional improvements stay in its report and do not start a fix.
-LENS_VERDICT="Change no file. Approve a change that meets its spec and improves the code, even if it is not perfect. End your final message with exactly one line: VERDICT: FINDINGS if something must change before merge, VERDICT: NITS if you have only optional improvements, or VERDICT: CLEAN."
+LENS_VERDICT="Change no file. Approve a change that meets its spec and improves the code, even if it is not perfect. When a finding is one case of a wider defect in the change, name the wider defect. End your final message with exactly one line: VERDICT: FINDINGS if something must change before merge, VERDICT: NITS if you have only optional improvements, or VERDICT: CLEAN."
 
 # write_step ID STAGE TASK [ROUND] [LOG] [RECORD]: run the builder, or the fixer for a round, and check its worktree.
 # RECORD goes to fail.
@@ -355,20 +358,38 @@ read_step() {
   return "$rc"
 }
 
-# review_loop ID: each round runs every ticket lens on the same commit. One fixer gets all findings of the round.
+# review_scope ROUND BASE WHOLE: the diff that a lens round reviews. BASE is the commit that the round before it
+# reviewed in this run. A run that does not know it, such as a retry, starts with a review of the whole change.
+review_scope() {
+  if [ "$1" -gt "$FULL_ROUNDS" ] && [ -n "$2" ]; then
+    echo "git diff $2..HEAD, the fix for the earlier findings. The whole change is git diff $3"
+  else
+    echo "git diff $3"
+  fi
+}
+
+# fix_task RULING FINDINGS SPECS EARLIER: the fixer's task for one ruling.
+fix_task() {
+  echo "Fix every finding in the ## Fix section of $1. Where a finding names a wider defect, fix every case of it in the change. The findings are in $2. $3 Earlier rounds: ${4:-none}. A finding that came back was not fixed at its cause: fix the cause."
+}
+
+# review_loop ID: each round runs every ticket lens on the same commit. The judge rules on the findings of the round,
+# and one fixer gets the ruling.
 review_loop() {
-  local id=$1 round=0 ticket earlier="" findings log n rc
+  local id=$1 round=0 ticket specs earlier="" rulings="" findings ruling reviewed="" log n rc
   local LENS_FINDINGS=()
   # The marker is named "lenses", not "review": a review marker of the older one-reviewer factory proves only the spec
   # review, so it must not skip the three lenses.
   marker_passed "$id" lenses && return 0
   ticket="$(rel_file "$id")"
-  # A retry continues the round numbers and keeps the earlier reports with findings.
+  specs="The ticket is $ticket and the spec is $SET/spec.md."
+  # A retry continues the round numbers and keeps the earlier rulings and reports with findings.
   # Every reviewer log on disk counts, whatever its name after the round, so reports
   # of an older factory version (one reviewer, "-rN-1") stay in the history.
   while IFS=$'\t' read -r n log; do
     [ "$n" -le "$round" ] || round=$n
     rc=0; verdict "${log%.log}.md" || rc=$?
+    if [ "$rc" -ne 1 ] && [[ "$log" == *-ruling.log ]]; then rulings="${rulings:+$rulings, }${log%.log}.md"; fi
     if [ "$rc" -eq 2 ]; then earlier="${earlier:+$earlier, }${log%.log}.md"; fi
   done < <(for log in "$EVIDENCE/logs/$id-review-r"*-*.log; do
       [[ "${log##*/}" =~ ^"$id"-review-r([0-9]+)-(.+)\.log$ ]] || continue
@@ -378,19 +399,29 @@ review_loop() {
     round=$((round + 1))
     stage_start "$id" review "$round" \
       && lens_round "$id" review "$round" "$EVIDENCE/logs/$id-review-r$round" \
-        "on git diff $INTEGRATION...HEAD. The spec source is the ticket $ticket." "${TICKET_LENS_SKILLS[@]}" || return 1
-    if [ "${#LENS_FINDINGS[@]}" -eq 0 ]; then
+        "on $(review_scope "$round" "$reviewed" "$INTEGRATION...HEAD"). The spec source is the ticket $ticket. Earlier rulings: ${rulings:-none}." \
+        "${TICKET_LENS_SKILLS[@]}" || return 1
+    rc=0
+    ruling="$EVIDENCE/logs/$id-review-r$round-ruling"
+    if [ "${#LENS_FINDINGS[@]}" -gt 0 ]; then
+      printf -v findings '%s, ' "${LENS_FINDINGS[@]}"; findings=${findings%, }
+      rule_on_findings "$id" review "$INTEGRATION...HEAD" "$specs" "$findings" "$rulings" "$ruling" "$round" || rc=$?
+      [ "$rc" -ne 1 ] || return 1
+    fi
+    if [ "$rc" -eq 0 ]; then
       stage_end "$id" review clean "$round" && mark_passed "$id" lenses; return
     fi
-    printf -v findings '%s, ' "${LENS_FINDINGS[@]}"; findings=${findings%, }
+    ruling+=.md
     if [ "$round" -ge "$MAX_ROUNDS" ]; then
-      fail "$id" review "findings remain after $MAX_ROUNDS rounds" "${LENS_FINDINGS[0]}" "$round"; return 1
+      fail "$id" review "findings remain after $MAX_ROUNDS rounds" "$ruling" "$round"; return 1
     fi
     # The findings event ends the round and starts its fix: the run viewer draws the fix from it.
     stage_end "$id" review findings "$round" || return 1
+    reviewed="$(git -C "$WORK/$id" rev-parse HEAD)" || return 1
     # The findings event is the round's result, so a failed fix goes to the stage snapshot only.
-    write_step "$id" review "Fix every finding in $findings that must change before merge, with the smallest change that fixes its cause. The ticket is $ticket and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "" snapshot-only || return 1
-    earlier="${earlier:+$earlier, }$findings"
+    write_step "$id" review "$(fix_task "$ruling" "$findings" "$specs" "$earlier")" "$round" "" snapshot-only || return 1
+    rulings="${rulings:+$rulings, }$ruling"
+    earlier="${earlier:+$earlier, }$findings, $ruling"
   done
 }
 
@@ -525,11 +556,12 @@ lens_round() {
   done
 }
 
-# The judge rules on this round. Only the verdict determines whether the factory starts a fix.
+# rule_on_findings ID STAGE CHANGE SPECS FINDINGS EARLIER LOG ROUND: the judge rules on one round of a ticket or the
+# set. Only the verdict determines whether the factory starts a fix.
 rule_on_findings() {
-  local findings=$1 earlier=$2 logp=$3 round=$4
-  read_step set lenses "$JUDGE" "$logp" "$round" <<PROMPT
-Rule on every finding in $findings for the change git diff main...HEAD. The spec is $SET/spec.md and the tickets are in $SET/issues. Earlier rulings: ${earlier:-none}. Read the code before you rule.
+  local id=$1 stage=$2 change=$3 specs=$4 findings=$5 earlier=$6 logp=$7 round=$8
+  read_step "$id" "$stage" "$JUDGE" "$logp" "$round" <<PROMPT
+Rule on every finding in $findings for the change git diff $change. $specs Earlier rulings: ${earlier:-none}. Read the code before you rule.
 The default is to fix. Leave a finding out of the fix list only for one of these reasons, and give the reason:
 - Wrong: quote the code line or the spec line that disproves it.
 - Out of scope: it asks for behaviour that the spec and the tickets do not name.
@@ -556,7 +588,8 @@ report_dir() {
 }
 
 set_lenses() {
-  local attempt round rc findings logs_dir ruling report earlier="" rulings=""
+  local attempt round rc findings logs_dir ruling report earlier="" rulings="" reviewed=""
+  local specs="The spec is $SET/spec.md and the tickets are in $SET/issues."
   local LENS_FINDINGS=()
   marker_passed set lenses && return 0
   # Each round gets a new directory, including after retries and changes to HEAD.
@@ -577,13 +610,13 @@ set_lenses() {
     round=$((10#${logs_dir##*/}))
     stage_start set lenses "$round" \
       && lens_round set lenses "$round" "$logs_dir/r$round" \
-        "to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. The spec is $SET/spec.md and the tickets are in $SET/issues. Earlier rulings: ${rulings:-none}." \
+        "to review $(review_scope "$round" "$reviewed" main...HEAD). Report on the code that the diff changes and on behaviour that the spec requires. $specs Earlier rulings: ${rulings:-none}." \
         "${LENS_SKILLS[@]}" || return 1
     rc=0
     ruling="$logs_dir/ruling.md"
     if [ "${#LENS_FINDINGS[@]}" -gt 0 ]; then
       printf -v findings '%s, ' "${LENS_FINDINGS[@]}"
-      rule_on_findings "${findings%, }" "$rulings" "$logs_dir/judge" "$round" || rc=$?
+      rule_on_findings set lenses main...HEAD "$specs" "${findings%, }" "$rulings" "$logs_dir/judge" "$round" || rc=$?
       [ "$rc" -ne 1 ] || return 1
       atomic "$ruling" <"$logs_dir/judge.md" \
         || { fail set lenses "cannot record the ruling" "$logs_dir/judge.md" "$round"; return 1; }
@@ -597,8 +630,9 @@ set_lenses() {
       fail set lenses "findings remain after $MAX_ROUNDS rounds" "$ruling" "$round"
       return 1
     fi
+    reviewed="$(git -C "$WORK/set" rev-parse HEAD)" || return 1
     stage_start set fix "$round" || return 1
-    write_step set fix "Fix every finding in the ## Fix section of $ruling. The findings are in ${findings%, }. The tickets are in $SET/issues and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "$logs_dir/fix" || return 1
+    write_step set fix "$(fix_task "$ruling" "${findings%, }" "$specs" "$earlier")" "$round" "$logs_dir/fix" || return 1
     stage_end set fix passed "$round" || return 1
     rulings="${rulings:+$rulings, }$ruling"
     earlier="${earlier:+$earlier, }${findings%, }, $ruling"
@@ -1089,9 +1123,9 @@ usage: factory run|status <ticket-set>
 
 Each ticket passes one review loop before it merges. Each round, three ticket lenses review the same commit in
 parallel: code-review, thermo-nuclear-code-quality-review and principle-test-behavior-not-implementation. A lens
-ends with FINDINGS (something must change), NITS (only optional improvements) or CLEAN. One fixer gets the reports
-with findings. The loop ends when no lens has findings on the same commit, or fails at round 15, counted across
-retries.
+ends with FINDINGS (something must change), NITS (only optional improvements) or CLEAN. The judge rules on the
+findings and one fixer gets the ruling. The loop ends when a round leaves nothing to fix, or fails at round 15,
+counted across retries. The first 4 rounds review the whole change; a later round reviews only the last fix.
 Override the roles with BUILDER (builds, proofs and merge conflicts), FIXER (review fixes), REVIEWER (the spec and tests lenses, the
 set lenses and interrogate seats), DESIGN_REVIEWER (the code quality lens) or JUDGE (lens rulings and interrogate).
 Use cli:model[:effort] for each role.

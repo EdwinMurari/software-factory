@@ -24,29 +24,26 @@ Where a ticket or the ticket set is in its path. A ticket's stages are build, re
 _Avoid_: Step, phase
 
 **Review loop**:
-One loop per ticket. Each round, three ticket lenses review the same commit of the ticket branch in parallel: spec (`code-review`), quality (`thermo-nuclear-code-quality-review`) and tests (`principle-test-behavior-not-implementation`). Each diffs the ticket branch against the integration branch and uses the ticket file as the spec. One fresh worker fixes the findings of all lenses, then all three lenses run again. The loop ends when all three are clean on the same commit, or fails at the round limit. No judge rules on ticket findings.
+One loop per ticket. Each round, three ticket lenses review the same commit of the ticket branch in parallel: spec (`code-review`), quality (`thermo-nuclear-code-quality-review`) and tests (`principle-test-behavior-not-implementation`). Each diffs the ticket branch against the integration branch and uses the ticket file as the spec. Each lens labels every finding required or optional. One fresh worker fixes the required findings, then all three lenses run again. The first 4 rounds review the whole ticket diff, and a later round reviews only the fix of the round before it. The loop ends when a round has no required finding, or fails at the round limit.
 
 **Lens**:
 A read-only review of a diff using one skill. A ticket lens reviews one ticket branch against the integration branch. There are three: `code-review`, `thermo-nuclear-code-quality-review` and `principle-test-behavior-not-implementation`. A set lens reviews the full ticket set diff from `main`. There are four: `code-review`, `thermo-nuclear-review`, `thermo-nuclear-code-quality-review` and `performance-optimization`.
 
 **Lens round**:
-All four set lenses review the same integration commit in parallel. If they report findings, the judge writes a ruling. If the ruling calls for fixes, one worker commits them and all four set lenses run again. A ticket review round runs the three ticket lenses instead, with no judge. The set proceeds to final proof when a round has no findings to fix.
+All four set lenses review the same integration commit in parallel. If a lens reports a required finding, one worker commits the fixes and all four set lenses run again. A ticket review round runs the three ticket lenses instead. In both, the first 4 rounds review the whole change and a later round reviews only the last fix. The set proceeds to final proof when a round has no required finding.
 
 **Worker**:
 The model role that builds, reviews, fixes, verifies the set and runs interrogate seats.
 
 **Judge**:
-The model role that resolves merge conflicts, rules on set findings and runs the interrogate parent.
-
-**Ruling**:
-The judge's record of which findings from a lens round need a fix. It gives a reason for each finding it leaves out. The landing commit saves the rulings with the ticket set.
+The model role that resolves merge conflicts and runs the interrogate parent.
 
 **Integration branch**:
 The one branch, `integration/<feature>`, that collects the tickets of a run. Each ticket branch starts from it, and each finished ticket merges into it after the fast check passes. A dependent ticket starts after its blocker merges, so it contains the blocker's commits. A rerun reuses the branch.
 _Avoid_: Staging branch, release branch
 
 **Landing**:
-Bringing the whole integration branch onto local `main` after the lenses and final proof pass. One commit marks the tickets done and adds the rulings and interrogate reports. If `main` moves after proof, the factory merges it and repeats the lenses and proof. Nothing lands when a ticket fails. Only one set lands at a time.
+Bringing the whole integration branch onto local `main` after the lenses and final proof pass. One commit marks the tickets done and adds the interrogate reports. If `main` moves after proof, the factory merges it and repeats the lenses and proof. Nothing lands when a ticket fails. Only one set lands at a time.
 _Avoid_: Delivery, integration, merge
 
 **Final proof**:

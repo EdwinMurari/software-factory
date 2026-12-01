@@ -127,6 +127,8 @@ After a ticket set lands, the factory suggests permanent checks from the finding
 - The Git hooks, filters, attributes and settings of the project, and its fast check, are the project's own code. The factory trusts them, as it does at a ticket merge and at a landing. It does not guard `main` against a hook, a filter or a fast check that works against the factory.
 - The fast check of a choice does not see files that Git ignores in the main checkout, or Git settings that apply only to that folder.
 - The `checks` stage and the command advance `main` with one Git fast-forward and no project merge hook. A landing runs the project's hooks as before. If Git itself is killed during a fast-forward, the checkout can be part-written, as at a landing today. The next command refuses a checkout that is not clean.
+- The landing keeps the method of `main`: one fast-forward, the fast check, and one commit that marks the tickets done, with the project hooks. This set adds one thing to it. The landing record names `main` before the landing, the integration commit and the last lens round, so the `checks` stage can find what landed. The commit that marks the tickets done is the one commit after the integration commit on `main` that has the tickets done and whose parent does not. Decided on 1 December 2026, after seven review rounds on a larger recovery method did not converge.
+- Recovery of a stopped landing assumes that, until the retry, nobody rewrites the history of `main`, and nobody renames or edits the ticket files of the set. If the factory cannot tell whether the landing finished, it stops and says so. It does not search the history for a replayed, reordered or reformatted commit.
 - A review finding that depends on a case outside these limits is an optional comment, not a required fix.
 
 **Documents**
@@ -158,4 +160,5 @@ After a ticket set lands, the factory suggests permanent checks from the finding
 - Suggestions from failed runs.
 - Direct changes to old product code by a patch.
 - Automatic acceptance of any suggestion.
+- Changes to how a set lands, and recovery of a landing after someone rewrites `main` or the ticket files. See "Limits of the protection of `main`".
 - Protection of `main` against the project's own Git hooks, filters and fast check. See "Limits of the protection of `main`".

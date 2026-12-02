@@ -77,6 +77,6 @@ In each round, all four set lenses review the same integration commit in paralle
 
 When a round has no findings to fix, the builder runs the full test suite and uses the project's verify skill to prove the set on a real instance. The judge then runs `interrogate` with two reviewer seats. Install `interrogate` and `arena` for the judge CLI before you start the run.
 
-The builder fixes every finding that `interrogate` keeps. A proof commit that changes code sends the set back through all four set lenses. A commit that changes only `.scratch/`, such as proof evidence, keeps the passed stages. A retry on the same commit reuses a passed verification.
+The builder fixes every finding that `interrogate` keeps. A proof commit that changes code sends the set back through all four set lenses. They review only the diff since the commit that they passed, not the whole change again. After a merge of `main`, they review the whole change. A commit that changes only `.scratch/`, such as proof evidence, keeps the passed stages. A retry on the same commit reuses a passed verification.
 
 After the proof passes, the factory fast-forwards local `main`. One commit marks the tickets done and adds the interrogate reports to the ticket set. The reports include the reasons for dropped findings.

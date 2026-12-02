@@ -597,7 +597,7 @@ report_dir() {
 }
 
 set_lenses() {
-  local attempt round rc findings="" logs_dir="" report earlier="" reviewed="" task
+  local attempt round rc findings="" logs_dir="" report earlier="" reviewed="" task passed
   local specs="The spec is $SET/spec.md and the tickets are in $SET/issues."
   local LENS_FINDINGS=() LENS_OPEN=()
   marker_passed set lenses && return 0
@@ -614,7 +614,15 @@ set_lenses() {
   for ((attempt = 1; attempt <= MAX_ROUNDS; attempt++)); do
     if [ "${#LENS_OPEN[@]}" -eq 0 ]; then
       LENS_OPEN=("${LENS_SKILLS[@]}")
-      task="to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. $specs Earlier rounds: ${earlier:-none}."
+      # After the lenses passed a commit, a later commit (a proof fix) gets a review of its own diff only. A review of
+      # the whole change finds new defects each time, so the proof would not end. A merge of main starts again.
+      passed="$(cat "$EVIDENCE/markers/set-lenses" 2>/dev/null)" || passed=""
+      if [ -n "$passed" ] && git -C "$WORK/set" merge-base --is-ancestor "$passed" HEAD 2>/dev/null \
+        && git -C "$WORK/set" merge-base --is-ancestor "$MERGED_MAIN" "$passed"; then
+        task="to review git diff $passed..HEAD. The review of the change up to $passed passed: do not review it again. A defect in this diff, or one that it makes, is a required finding. Any other new finding is optional. $specs Earlier rounds: ${earlier:-none}."
+      else
+        task="to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. $specs Earlier rounds: ${earlier:-none}."
+      fi
     else
       task="$(check_task "$logs_dir/r$((10#${logs_dir##*/}))" "$reviewed" "$specs")"
     fi

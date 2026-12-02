@@ -47,7 +47,7 @@ Bringing the whole integration branch onto local `main` after the lenses and fin
 _Avoid_: Delivery, integration, merge
 
 **Final proof**:
-The worker runs the full test suite and uses the project's verify skill. The judge runs `interrogate` with two worker seats. Kept findings go straight to a fixer. If either worker commits a change, the lenses review the new commit before the set can land.
+The worker runs the full test suite and uses the project's verify skill. The judge runs `interrogate` with two worker seats. Kept findings go straight to a fixer. If either worker commits a change, the lenses review the diff of that change before the set can land.
 
 **Verification**:
 Proof of the ticket set's behaviour on the integration branch, on a real running instance, through the project's verify skill. Every project has one.

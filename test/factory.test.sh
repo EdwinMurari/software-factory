@@ -960,7 +960,7 @@ check "a proof fix sends the changed commit through every lens and full test bef
   done
 '
 setup; VERIFY_FIX=1 run
-check "a verification commit returns to every lens before interrogate" '
+check "a verification commit returns to every lens before interrogate, and the lenses review only its diff" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
   [ "$(wc -l <"$T/prove.log")" -eq 1 ] &&
   [ "$(wc -l <"$T/full-test.log")" -eq 2 ] &&
@@ -970,6 +970,11 @@ check "a verification commit returns to every lens before interrogate" '
     cmp -s "$T/full-test.log" "$T/head-feat-$skill" || exit 1
   done &&
   ls "$E"/logs/set-lenses/000002/r2-code-review.* >/dev/null 2>&1 && ! ls "$E"/logs/set-lenses/000002/r1-* >/dev/null 2>&1 &&
+  passed="$(sed -n 1p "$T/head-feat-scope")" &&
+  for skill in scope defects quality performance; do
+    [ "$(grep -c "to review git diff main\.\.\.HEAD\." "$T/prompt-feat-$skill")" -eq 1 ] &&
+    grep -qF "to review git diff $passed..HEAD. The review of the change up to $passed passed: do not review it again. A defect in this diff, or one that it makes, is a required finding. Any other new finding is optional. The spec is $S/spec.md and the tickets are in $S/issues. Earlier rounds: none." "$T/prompt-feat-$skill" || exit 1
+  done &&
   [ "$(jq -rs "map(select(.ticket == \"set\" and .stage == \"lenses\" and .outcome == \"clean\") | .round) | join(\" \")" "$E/timeline.jsonl")" = "1 2" ]
 '
 setup; VERIFY_FIX=scratch run

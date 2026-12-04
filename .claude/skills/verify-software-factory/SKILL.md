@@ -5,7 +5,7 @@ description: Check, test and prove the software factory script on Berry or the M
 
 # Verify Software Factory
 
-The factory is a bash script that runs on Berry (`ssh gl502`) and on the Mac. It needs bash 5.1 or later, `flock`, `jq` and `git`. The tests must pass on both hosts. On the Mac, put Homebrew first on `PATH` (for example `PATH=/opt/homebrew/bin:$PATH V check`), because `/bin/bash` is 3.2. Below, `V` means `.claude/skills/verify-software-factory/verify.sh` in the checkout you work in.
+The factory is a bash script that runs on Berry (`ssh berry`) and on the Mac. It needs bash 5.1 or later, `flock`, `jq` and `git`. The tests must pass on both hosts. On the Mac, put Homebrew first on `PATH` (for example `PATH=/opt/homebrew/bin:$PATH V check`), because `/bin/bash` is 3.2. Below, `V` means `.claude/skills/verify-software-factory/verify.sh` in the checkout you work in.
 
 ## Test loop
 

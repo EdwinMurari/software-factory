@@ -277,7 +277,7 @@ export FAKE_EVID="$T/proj/.scratch/feat/factory"
 export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T/projects" FAKE_STATE="$T" FAKE_MAIN="$T/proj" HEARTBEAT_SECS=1
 export HOME="$T/home"
 unset CODEX_HOME BUILDER FIXER REVIEWER DESIGN_REVIEWER JUDGE IMPLEMENTER REVIEWERS MERGER MEMINFO MEM_MIN_KIB MEM_POLL_SECS MEM_ACK_FILE
-for skill in code-review thermo-nuclear-review thermo-nuclear-code-quality-review performance-optimization principle-test-behavior-not-implementation interrogate arena; do
+for skill in code-review thermo-nuclear-review thermo-nuclear-code-quality-review performance-optimization principle-test-behavior-not-implementation interrogate arena poteto-mode; do
   for skilldir in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
     mkdir -p "$skilldir/$skill"
     printf '# fake skill\n' >"$skilldir/$skill/SKILL.md"
@@ -594,7 +594,9 @@ setup; RV="review-scope/$M/1=FINDINGS review-quality/$O/1=FINDINGS review-scope/
 r="$E/logs/01-review-r"
 check "one fixer gets the reports with findings of each round and the earlier rounds" '
   [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
-    [ "$(sed -n 1p "$T/prompt-01-fix")" = "Fix every required finding in ${r}1-code-review.md, ${r}1-thermo-nuclear-code-quality-review.md. $FIX_RULES The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: none. A finding that came back was not fixed at its cause: fix the cause." ] &&
+    [ "$(sed -n 1p "$T/prompt-01-fix")" = "Read $HOME/.agents/skills/poteto-mode/SKILL.md and follow it." ] &&
+    ! grep -q "poteto-mode" "$T/prompt-01-build" &&
+    [ "$(sed -n 2p "$T/prompt-01-fix")" = "Fix every required finding in ${r}1-code-review.md, ${r}1-thermo-nuclear-code-quality-review.md. $FIX_RULES The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: none. A finding that came back was not fixed at its cause: fix the cause." ] &&
     grep -qFx "Fix every required finding in ${r}2-code-review.md. $FIX_RULES The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: ${r}1-code-review.md, ${r}1-thermo-nuclear-code-quality-review.md, ${r}1-fix.md. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-01-fix" &&
     [ "$(grep -c "^Fix every required finding" "$T/prompt-01-fix")" -eq 2 ]
 '
@@ -1011,6 +1013,13 @@ check "a clean verdict with no report leaves main unchanged" '
   [ "$rc" -ne 0 ] && [ "$(st 01)" = ready-for-agent ] &&
   [ "$(git -C "$T/proj" rev-list --count main)" -eq 1 ] &&
   [ "$(jq -r .set.reason "$E/stage.json")" = "interrogate did not write a report" ]
+'
+setup
+mv "$HOME/.agents/skills/poteto-mode/SKILL.md" "$T/fixer-skill"
+run
+mv "$T/fixer-skill" "$HOME/.agents/skills/poteto-mode/SKILL.md"
+check "preflight rejects a missing poteto-mode skill on the fixer host" '
+  [ "$rc" -ne 0 ] && grep -q "missing poteto-mode skill for codex" "$T/run.log" && [ ! -e "$T/cli.log" ]
 '
 for skill in interrogate arena; do
   setup

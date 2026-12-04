@@ -64,7 +64,7 @@ The factory has five roles. Each role is `cli:model[:effort]`. Set the environme
 | Role | Work | Default |
 | --- | --- | --- |
 | `BUILDER` | Builds, the proof and merge conflicts | `claude:claude-opus-5-5:medium` |
-| `FIXER` | Fixes after ticket and set reviews | `codex:gpt-6.2-sol:medium` |
+| `FIXER` | Fixes after ticket and set reviews, with the `poteto-mode` skill | `codex:gpt-6.2-sol:medium` |
 | `REVIEWER` | The spec and tests ticket lenses, four set lenses and the interrogate seats | `codex:gpt-6.2-sol:high` |
 | `DESIGN_REVIEWER` | The `thermo-nuclear-code-quality-review` lens, for tickets and the set | `claude:claude-opus-5-5:high` |
 | `JUDGE` | The interrogate parent | `claude:claude-opus-5-5:medium` |

@@ -274,7 +274,7 @@ setup() {
 }
 st() { grep -m1 Status "$T/proj/.scratch/feat/issues/$1-"*.md | sed 's/.*:\** *//'; }
 export FAKE_EVID="$T/proj/.scratch/feat/factory"
-export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T/projects" FAKE_STATE="$T" FAKE_MAIN="$T/proj" HEARTBEAT_SECS=1
+export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T" FAKE_STATE="$T" FAKE_MAIN="$T/proj" HEARTBEAT_SECS=1
 export HOME="$T/home"
 unset CODEX_HOME BUILDER FIXER REVIEWER DESIGN_REVIEWER JUDGE IMPLEMENTER REVIEWERS MERGER MEMINFO MEM_MIN_KIB MEM_POLL_SECS MEM_ACK_FILE
 for skill in code-review thermo-nuclear-review thermo-nuclear-code-quality-review performance-optimization principle-test-behavior-not-implementation interrogate arena poteto-mode; do
@@ -1159,9 +1159,14 @@ setup; printf '.scratch/feat/issues/04-x.md\n' >.gitignore; git add -A; git comm
 check "untracked ticket refused when run from the set folder" "[ $rc -ne 0 ] && grep -q '04-x.md is not committed' $T/run.log && [ -z \"\$(git -C $T/proj branch --list 'ticket/*')\" ]"
 setup; mkdir -p $E; echo 'not json' >$E/stage.json; run
 check "failed snapshot write fails the run, keeps the old snapshot, lands nothing" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(cat $E/stage.json)\" = 'not json' ]"
-setup; mkdir .stfolder; run
+setup; mkdir .stfolder; FACTORY_HOST_DIR=$T/projects run
 check "Syncthing copy outside the host project root refused, no evidence" "[ $rc -ne 0 ] && grep -q 'Syncthing copy' $T/run.log && [ ! -e $E ]"
 setup; mkdir .stfolder; FACTORY_HOST_DIR=$T run
 check "Syncthing folder inside the host project root runs" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ]"
+
+setup; FACTORY_HOST_DIR=$T/projects run
+check "checkout outside the host project root refused, so no run hides from the viewer" "[ $rc -ne 0 ] && grep -q \"outside $T/projects, so the run viewer cannot list this run\" $T/run.log && [ ! -e $E ]"
+setup; FACTORY_HOST_DIR=$T/no-such-root run
+check "host without a project root runs a Mac-only repository" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ]"
 
 [ "$ok" = 1 ] && echo "ALL PASS" || { echo "SOME FAILED"; exit 1; }

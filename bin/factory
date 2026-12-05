@@ -862,6 +862,7 @@ installed_skill_file() {
 
 preflight() {
   ! synced_copy || die "$MAIN is a Syncthing copy of a Berry project. Landing here would commit to a synced main: run it on Berry"
+  ! unlisted_checkout || die "$MAIN is outside $(host_dir), so the run viewer cannot list this run. Clone the project to $(host_dir)/<group>/<project>-$FEATURE, check out main there, and run from that clone"
   git -C "$SETDIR" rev-parse --show-toplevel >/dev/null 2>&1 || die "$SETDIR is not in a Git repository"
   [ "$(git -C "$MAIN" rev-parse --absolute-git-dir)" = "$(git -C "$MAIN" rev-parse --path-format=absolute --git-common-dir)" ] \
     || die "$MAIN is a worktree: run from the project's main checkout"
@@ -905,10 +906,23 @@ preflight() {
   [ ! -f "$EVIDENCE/halt" ] || die "$FEATURE is halted after a landing failed"
 }
 
+# host_dir: Berry's project root, the one folder the run viewer lists. Physical when it exists.
+host_dir() {
+  local host="${FACTORY_HOST_DIR:-/srv/appdata/berry/projects}"
+  (cd "$host" 2>/dev/null && pwd -P) || printf '%s\n' "$host"
+}
+
+# unlisted_checkout: this host has Berry's project root, and MAIN is outside it. A Mac has no project root,
+# so a Mac-only repository still runs there.
+unlisted_checkout() {
+  local host; host="$(host_dir)"
+  [ -d "$host" ] || return 1
+  case "$MAIN/" in "$host"/*) return 1 ;; esac
+}
+
 # synced_copy: MAIN is inside a Syncthing folder (marked by .stfolder) but not inside Berry's project root.
 synced_copy() {
-  local host="${FACTORY_HOST_DIR:-/srv/appdata/berry/projects}" d="$MAIN"
-  host="$(cd "$host" 2>/dev/null && pwd -P)" || host="${FACTORY_HOST_DIR:-/srv/appdata/berry/projects}"
+  local host d="$MAIN"; host="$(host_dir)"
   case "$MAIN/" in "$host"/*) return 1 ;; esac
   while :; do
     [ ! -d "$d/.stfolder" ] || return 0

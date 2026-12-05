@@ -17,6 +17,8 @@ ln -sfn ~/Documents/Projects/Berry/software-factory/bin/factory ~/.local/bin/fac
 
 Put Homebrew first on `PATH`, so that `bash` is bash 5.1 or later. On the Mac, use the factory for Mac-only repositories. A Berry project that Syncthing shares to the Mac must run on Berry. The factory refuses a project in a Syncthing folder outside Berry's project root, because a landing there would commit to a synced `main`.
 
+On Berry, the main checkout must be inside Berry's project root, `/srv/appdata/berry/projects`. The run viewer lists only ticket sets there, so the factory refuses a checkout outside it. To run beside work in progress in the project's own checkout, clone the project to `/srv/appdata/berry/projects/<group>/<project>-<feature>` and check out `main` there. Syncthing shares only the folders it names, so it does not copy the clone to the Mac. A run on the Mac is never listed in the viewer: follow it with `factory status`.
+
 The project's main checkout needs a `.factory.env` file naming its verify skill folder:
 
 ```sh

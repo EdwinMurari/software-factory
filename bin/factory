@@ -12,10 +12,12 @@ fi
 # Upstream skills own every agent instruction. This script only picks the skill, the worktree and what counts as done.
 # Each ticket passes one review loop before it merges. Each round, three ticket lenses (code-review,
 # thermo-nuclear-code-quality-review and principle-test-behavior-not-implementation) review the same commit in parallel,
-# and one fixer gets the reports with required findings. The loop ends when a round has no required finding.
+# and the ticket's builder session gets the reports with required findings and fixes them. The loop ends when a round has no required finding.
 # The first round reviews the whole change. A later round is a check: each lens with a required finding checks its own
 # findings and the fix, and looks for nothing else.
-# The builder writes code: builds, proofs and merge conflicts; the fixer writes the review fixes. The reviewer runs the spec and tests ticket lenses,
+# Each ticket has one builder session: it builds, then makes every fix, so a fix keeps the context of the build. The set
+# has one builder session for its fixes and proof. Reviewers start fresh. A merge conflict gets a new builder session.
+# The reviewer runs the spec and tests ticket lenses,
 # the set lenses and the interrogate seats; the design reviewer runs the code quality lens. The judge runs interrogate.
 # Each role is cli:model[:effort].
 set -euo pipefail
@@ -23,7 +25,6 @@ set -euo pipefail
 # Outside Syncthing, so worktrees never sync between hosts.
 WORK_ROOT="${WORK_ROOT:-$([ -d /srv/appdata/berry ] && echo /srv/appdata/berry/work || echo "$HOME/.local/share/factory/work")}"
 BUILDER="${BUILDER:-claude:claude-opus-5-5:medium}"
-FIXER="${FIXER:-codex:gpt-6.2-sol:medium}"
 REVIEWER="${REVIEWER:-codex:gpt-6.2-sol:high}"
 DESIGN_REVIEWER="${DESIGN_REVIEWER:-claude:claude-opus-5-5:high}"
 JUDGE="${JUDGE:-claude:claude-opus-5-5:medium}"
@@ -32,6 +33,8 @@ MEM_MIN_KIB="${MEM_MIN_KIB:-2097152}"      # a new ticket waits while free memor
 MEM_POLL_SECS="${MEM_POLL_SECS:-5}"
 MEMINFO="${MEMINFO:-/proc/meminfo}"
 MAX_ROUNDS=15
+# A builder session compacts its context at 200k tokens, so up to 15 fix rounds fit.
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW="${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-200000}"
 # Each ticket round runs these lenses on the ticket branch.
 TICKET_LENS_SKILLS=(
   code-review
@@ -150,24 +153,38 @@ agent_command() {
     claude) command_args=(claude -p --output-format stream-json --verbose --model "$model"
       ${effort:+--effort "$effort"} --dangerously-skip-permissions) ;;
     codex) command_args=(codex exec --dangerously-bypass-approvals-and-sandbox -m "$model"
-      ${effort:+-c "model_reasoning_effort=\"$effort\""}) ;;
+      -c model_auto_compact_token_limit=200000 ${effort:+-c "model_reasoning_effort=\"$effort\""}) ;;
     *) return 1 ;;
   esac
   command_args=("${AGENT_SCOPE[@]}" "${command_args[@]}")
 }
 
-# agent ROLE DIR LOG <<<PROMPT: save the final message in LOG.md and full output in LOG.log.
+# agent ROLE DIR LOG [SESSION] <<<PROMPT: save the final message in LOG.md and full output in LOG.log. With SESSION,
+# the agent resumes the session whose id is in that file, or starts a session and saves its id there.
 agent() {
-  local rc=0 argv=()
+  local rc=0 argv=() session="" i
   agent_command "$1" argv || { echo "unknown agent CLI in role $1" >"$3.log"; return 1; }
+  [ -z "${4:-}" ] || session="$(cat "$4" 2>/dev/null)" || session=""
   case "${1%%:*}" in
     claude)
+      if [ -n "$session" ]; then argv+=(--resume "$session")
+      elif [ -n "${4:-}" ]; then session="$(uuidgen | tr '[:upper:]' '[:lower:]')" && argv+=(--session-id "$session"); fi
       (cd "$2" && "${argv[@]}" >"$3.log" 2>&1 6>&- 7>&- 8>&-) || rc=$?
       # A background task that reports late resumes the agent, so only the last result is its final message.
-      jq -Rrn '[inputs | fromjson? | select(.type == "result") | .result // empty] | last // empty' "$3.log" >"$3.md" 2>/dev/null || true
-      return "$rc" ;;
-    codex) "${argv[@]}" -C "$2" -o "$3.md" - >"$3.log" 2>&1 6>&- 7>&- 8>&- ;;
+      jq -Rrn '[inputs | fromjson? | select(.type == "result") | .result // empty] | last // empty' "$3.log" >"$3.md" 2>/dev/null || true ;;
+    codex)
+      if [ -n "$session" ]; then
+        # `codex exec resume` takes the options of exec but no -C.
+        for i in "${!argv[@]}"; do [ "${argv[$i]}" != exec ] || break; done
+        argv=("${argv[@]:0:i+1}" resume "${argv[@]:i+1}" "$session")
+        (cd "$2" && "${argv[@]}" -o "$3.md" - >"$3.log" 2>&1 6>&- 7>&- 8>&-) || rc=$?
+      else
+        "${argv[@]}" -C "$2" -o "$3.md" - >"$3.log" 2>&1 6>&- 7>&- 8>&- || rc=$?
+        [ -z "${4:-}" ] || session="$(sed -n 's/^session id: //p' "$3.log" | head -n 1)"
+      fi ;;
   esac
+  if [ "$rc" -eq 0 ] && [ -n "${4:-}" ] && [ -n "$session" ] && [ ! -s "$4" ]; then printf '%s\n' "$session" | atomic "$4"; fi
+  return "$rc"
 }
 
 # settled ID STAGE AGENT_LOG ROUND [WORKTREE] [RECORD]: after a writing step the worktree is committed and passes the
@@ -197,21 +214,25 @@ WRITING_TESTS="Run only the tests that you add or change. The full test suite ru
 READ_ONLY="Change no file. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS."
 # The reviewer labels each finding, as in Google's review practice. Only a required finding starts a fix; optional
 # findings stay in the report.
-LENS_VERDICT="Change no file. Approve a change that meets its spec and improves the code, even if it is not perfect. When a finding is one case of a wider defect in the change, name the wider defect. Label each finding required or optional: a required finding must change before merge. End your final message with exactly one line: VERDICT: FINDINGS if a finding is required, VERDICT: NITS if every finding is optional, or VERDICT: CLEAN."
+LENS_VERDICT="Change no file. Keep the report short and precise: for each finding give the file and line, the defect and its effect, with no summary of the change. Approve a change that meets its spec and improves the code, even if it is not perfect. When a finding is one case of a wider defect in the change, name the wider defect. Label each finding required or optional: a required finding must change before merge. End your final message with exactly one line: VERDICT: FINDINGS if a finding is required, VERDICT: NITS if every finding is optional, or VERDICT: CLEAN."
 
-# write_step ID STAGE TASK [ROUND] [LOG] [RECORD]: run the builder, or the fixer for a round, and check its worktree.
-# RECORD goes to fail.
+# write_step ID STAGE TASK [ROUND] [LOG] [RECORD]: run the builder session of ID (a ticket or set), to build or to fix
+# a round, and check its worktree. RECORD goes to fail.
 write_step() {
-  local id=$1 stage=$2 round=${4:-0} logp="$EVIDENCE/logs/$1-$2" record=${6:-} before test_scope="" fix_skill="" role="$BUILDER" who=builder
-  [ "$round" -eq 0 ] || { logp+="-r$round-fix"; role="$FIXER"; who=fixer; }
+  local id=$1 stage=$2 round=${4:-0} logp="$EVIDENCE/logs/$1-$2" record=${6:-} before test_scope="" fix_skill="" fix_report="" who=builder
+  [ "$round" -eq 0 ] || { logp+="-r$round-fix"; who=fixer; }
   logp="${5:-$logp}"
   if [ "$stage" = build ] || [ "$round" -gt 0 ]; then test_scope=$'\n'"$WRITING_TESTS"; fi
   before="$(git -C "$WORK/$id" rev-parse HEAD)"
-  # A fixer works in poteto mode: fix the root cause, attack a premise that failed twice, prove that it works.
-  [ "$round" -eq 0 ] || fix_skill="Read $FIXER_SKILL and follow it."$'\n'
-  agent "$role" "$WORK/$id" "$logp" <<PROMPT || { fail "$id" "$stage" "$who exited non-zero" "$logp.log" "$round" "$record"; return 1; }
+  # A fix works in poteto mode: fix the root cause, attack a premise that failed twice, prove that it works.
+  # The next round's reviewers read the final message, so it stays short.
+  if [ "$round" -ne 0 ]; then
+    fix_skill="Read $FIX_SKILL and follow it."$'\n'
+    fix_report=$'\n'"Keep your final message short: one line for each finding, on what you changed or why the finding is wrong."
+  fi
+  agent "$BUILDER" "$WORK/$id" "$logp" "$EVIDENCE/sessions/$id" <<PROMPT || { fail "$id" "$stage" "$who exited non-zero" "$logp.log" "$round" "$record"; return 1; }
 $fix_skill$3
-Work only in this worktree, on branch $(branch_of "$id"). Commit your work and make $VERIFY check pass. Do not push, touch main or other worktrees, or edit a ticket's Status line.$test_scope
+Work only in this worktree, on branch $(branch_of "$id"). Commit your work and make $VERIFY check pass. Do not push, touch main or other worktrees, or edit a ticket's Status line.$test_scope$fix_report
 PROMPT
   settled "$id" "$stage" "$logp" "$round" "" "$record" || return 1
   if [ "$round" -ne 0 ] && [ "$(git -C "$WORK/$id" rev-parse HEAD)" = "$before" ]; then
@@ -387,14 +408,17 @@ open_lenses() {
   done
 }
 
-# fix_task FINDINGS SPECS EARLIER: the fixer's task for one round. The fixer answers a wrong finding with a reason, as
+# earlier_rounds ID EARLIER: a builder session already holds the earlier rounds. Only a new session gets their reports.
+earlier_rounds() { [ -s "$EVIDENCE/sessions/$1" ] || echo " Earlier rounds: ${2:-none}."; }
+
+# fix_task ID FINDINGS SPECS EARLIER: the fix task for one round. The fixer answers a wrong finding with a reason, as
 # an author does in review; its final message is in the fix report, which the next round gets.
 fix_task() {
-  echo "Fix every required finding in $1. Where a finding names a wider defect, fix every case of it in the change. If a finding is wrong, change nothing for it and give the reason in your final message. $2 Earlier rounds: ${3:-none}. A finding that came back was not fixed at its cause: fix the cause."
+  echo "Fix every required finding in $2. Where a finding names a wider defect, fix every case of it in the change. If a finding is wrong, change nothing for it and give the reason in your final message. $3$(earlier_rounds "$1" "$4") A finding that came back was not fixed at its cause: fix the cause."
 }
 
-# review_loop ID: each round runs every ticket lens on the same commit, and one fixer gets the reports with required
-# findings.
+# review_loop ID: each round runs every ticket lens on the same commit, and the ticket's builder session gets the
+# reports with required findings.
 review_loop() {
   local id=$1 round=0 ticket specs earlier="" findings="" reviewed="" log n rc fix task
   local LENS_FINDINGS=() LENS_OPEN=()
@@ -444,7 +468,7 @@ review_loop() {
     stage_end "$id" review findings "$round" || return 1
     reviewed="$(git -C "$WORK/$id" rev-parse HEAD)" || return 1
     # The findings event is the round's result, so a failed fix goes to the stage snapshot only.
-    write_step "$id" review "$(fix_task "$findings" "$specs" "$earlier")" "$round" "" snapshot-only || return 1
+    write_step "$id" review "$(fix_task "$id" "$findings" "$specs" "$earlier")" "$round" "" snapshot-only || return 1
     fix="$EVIDENCE/logs/$id-review-r$round-fix.md"
     earlier="${earlier:+$earlier, }$findings"
     [ ! -s "$fix" ] || earlier="$earlier, $fix"
@@ -647,7 +671,7 @@ set_lenses() {
     fi
     reviewed="$(git -C "$WORK/set" rev-parse HEAD)" || return 1
     stage_start set fix "$round" || return 1
-    write_step set fix "$(fix_task "$findings" "$specs" "$earlier")" "$round" "$logs_dir/fix" || return 1
+    write_step set fix "$(fix_task set "$findings" "$specs" "$earlier")" "$round" "$logs_dir/fix" || return 1
     stage_end set fix passed "$round" || return 1
     earlier="${earlier:+$earlier, }$findings"
     [ ! -s "$logs_dir/fix.md" ] || earlier="$earlier, $logs_dir/fix.md"
@@ -723,7 +747,7 @@ PROMPT
   done
   stage_start set fix "$round" || return 1
   rc=0
-  write_step set fix "Fix every finding in the Findings section of $report. The tickets are in $SET/issues and the spec is $SET/spec.md. Earlier rounds: ${earlier:-none}. A finding that came back was not fixed at its cause: fix the cause." "$round" "$dir/fix" || rc=$?
+  write_step set fix "Fix every finding in the Findings section of $report. The tickets are in $SET/issues and the spec is $SET/spec.md.$(earlier_rounds set "$earlier") A finding that came back was not fixed at its cause: fix the cause." "$round" "$dir/fix" || rc=$?
   clean_proof_seats || { fail set fix "cannot remove interrogate seat worktrees" "$report" "$round"; return 1; }
   [ "$rc" -eq 0 ] && stage_end set fix passed "$round" && return 2
   return 1
@@ -895,12 +919,12 @@ preflight() {
   esac
   VERIFY="$VERIFY_SKILL/verify.sh"   # relative, so it resolves inside each worktree
   local role skill lens_cli judge_cli="${JUDGE%%:*}"
-  for role in "$BUILDER" "$FIXER" "$REVIEWER" "$DESIGN_REVIEWER" "$JUDGE"; do command -v "${role%%:*}" >/dev/null || die "${role%%:*} CLI not found"; done
+  for role in "$BUILDER" "$REVIEWER" "$DESIGN_REVIEWER" "$JUDGE"; do command -v "${role%%:*}" >/dev/null || die "${role%%:*} CLI not found"; done
   for skill in "${TICKET_LENS_SKILLS[@]}" "${LENS_SKILLS[@]}"; do
     lens_cli="$(lens_role "$skill")"; lens_cli="${lens_cli%%:*}"
     installed_skill_file "$lens_cli" "$skill" >/dev/null || die "missing lens skill $skill for $lens_cli on this host"
   done
-  FIXER_SKILL="$(installed_skill_file "${FIXER%%:*}" poteto-mode)" || die "missing poteto-mode skill for ${FIXER%%:*} on this host"
+  FIX_SKILL="$(installed_skill_file "${BUILDER%%:*}" poteto-mode)" || die "missing poteto-mode skill for ${BUILDER%%:*} on this host"
   INTERROGATE_SKILL="$(installed_skill_file "$judge_cli" interrogate)" || die "missing interrogate skill for $judge_cli on this host"
   ARENA_SKILL="$(installed_skill_file "$judge_cli" arena)" || die "missing arena skill used by interrogate for $judge_cli on this host"
   [ ! -f "$EVIDENCE/halt" ] || die "$FEATURE is halted after a landing failed"
@@ -977,7 +1001,7 @@ start_job() {
   else ticket_state "$1" running build 0 || return 1; ( ticket_job "$1" ) &
   fi
   JOBS[$!]=$1
-  if [ "$1" = set ]; then log "start: the ticket set's lenses, final proof and landing"; else log "start: $1; builder $BUILDER, fixer $FIXER, reviewer $REVIEWER"; fi
+  if [ "$1" = set ]; then log "start: the ticket set's lenses, final proof and landing"; else log "start: $1; builder $BUILDER, reviewer $REVIEWER"; fi
 }
 stop_job_processes() {
   local pid=$1
@@ -1023,7 +1047,7 @@ cmd_run() {
   [ "$#" -eq 1 ] || die "usage: factory run <ticket-set>"
   load_set "$1"
   preflight
-  mkdir -p "$EVIDENCE/logs" "$EVIDENCE/markers" "$WORK"
+  mkdir -p "$EVIDENCE/logs" "$EVIDENCE/markers" "$EVIDENCE/sessions" "$WORK"
   printf '*\n' >"$EVIDENCE/.gitignore"   # evidence is never committed
   exec 8>"$EVIDENCE/run.lock"
   flock -n 8 || die "$FEATURE already has a run in progress"
@@ -1150,10 +1174,10 @@ usage: factory run|status <ticket-set>
 
 Each ticket passes one review loop before it merges. Each round, three ticket lenses review the same commit in
 parallel: code-review, thermo-nuclear-code-quality-review and principle-test-behavior-not-implementation. A lens
-ends with FINDINGS (a finding is required), NITS (every finding is optional) or CLEAN. One fixer gets the reports
-with required findings. The loop ends when a round has no required finding, or fails at round 15,
+ends with FINDINGS (a finding is required), NITS (every finding is optional) or CLEAN. The builder session of the ticket
+fixes the required findings. The loop ends when a round has no required finding, or fails at round 15,
 counted across retries. The first round reviews the whole change; a later round only checks the findings and their fix.
-Override the roles with BUILDER (builds, proofs and merge conflicts), FIXER (review fixes), REVIEWER (the spec and tests lenses, the
+Override the roles with BUILDER (builds, proofs, review fixes and merge conflicts), REVIEWER (the spec and tests lenses, the
 set lenses and interrogate seats), DESIGN_REVIEWER (the code quality lens) or JUDGE (interrogate).
 Use cli:model[:effort] for each role.
 USAGE

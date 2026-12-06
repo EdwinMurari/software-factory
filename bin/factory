@@ -203,7 +203,6 @@ skill_ref() {
 }
 
 WRITING_TESTS="Run only the tests that you add or change. The full test suite runs in a later stage."
-READ_ONLY="Change no file. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS."
 # The reviewer labels each finding, as in Google's review practice. Only a required finding starts a fix; optional
 # findings stay in the report.
 LENS_VERDICT="Change no file. Keep the report short and precise: for each finding give the file and line, the defect and its effect, with no summary of the change. Approve a change that meets its spec and improves the code, even if it is not perfect. When a finding is one case of a wider defect in the change, name the wider defect. Label each finding required or optional: a required finding must change before merge. End your final message with exactly one line: VERDICT: FINDINGS if a finding is required, VERDICT: NITS if every finding is optional, or VERDICT: CLEAN."

@@ -1,68 +1,93 @@
 # Software factory
 
-Design the outcome with the user. Brainstorm, then use `grill-with-docs`, `to-spec`, and `to-tickets`. Agree the tickets and their order before starting the factory.
+The factory builds an agreed ticket set without a human. It builds, reviews, proves and lands the work on local `main`.
 
-On Berry, link `factory` from the permanent main checkout:
+![Overview](docs/diagrams/overview.svg)
+
+## 1. Design the ticket set
+
+Do this part with the user.
+
+1. Brainstorm the outcome.
+2. Use `grill-with-docs`, then `to-spec`, then `to-tickets`.
+3. Agree the tickets and their order before you start the factory.
+
+## 2. Choose where to run
+
+![Where to run](docs/diagrams/where.svg)
+
+- **Berry project:** run on Berry. The checkout must be under `/srv/appdata/berry/projects`. If not, the run viewer cannot list it, and the factory refuses it.
+- **Mac-only repository:** run on the Mac. The viewer does not list Mac runs. Use `factory status`.
+- **Work in progress in the main checkout:** clone the project to `/srv/appdata/berry/projects/<group>/<project>-<feature>`. Check out `main` there. Syncthing does not copy this clone to the Mac.
+
+The factory refuses a Syncthing copy of a Berry project on the Mac. A landing there would commit to a synced `main`.
+
+## 3. Install
+
+On Berry:
 
 ```sh
 ln -sfn /srv/appdata/berry/projects/services/software-factory/bin/factory ~/.local/bin/factory
 ```
 
-On the Mac, install the tools, then link `factory` from the Mac checkout:
+On the Mac:
 
 ```sh
 brew install bash flock tmux jq
 ln -sfn ~/Documents/Projects/Berry/software-factory/bin/factory ~/.local/bin/factory
 ```
 
-Put Homebrew first on `PATH`, so that `bash` is bash 5.1 or later. On the Mac, use the factory for Mac-only repositories. A Berry project that Syncthing shares to the Mac must run on Berry. The factory refuses a project in a Syncthing folder outside Berry's project root, because a landing there would commit to a synced `main`.
+On the Mac, put Homebrew first on `PATH`. The factory needs bash 5.1 or later.
 
-On Berry, the main checkout must be inside Berry's project root, `/srv/appdata/berry/projects`. The run viewer lists only ticket sets there, so the factory refuses a checkout outside it. To run beside work in progress in the project's own checkout, clone the project to `/srv/appdata/berry/projects/<group>/<project>-<feature>` and check out `main` there. Syncthing shares only the folders it names, so it does not copy the clone to the Mac. A run on the Mac is never listed in the viewer: follow it with `factory status`.
+Install every skill that a role uses, for the CLI of that role (see [Roles](#roles)). If a skill is missing, the preflight stops the run.
 
-The project's main checkout needs a `.factory.env` file naming its verify skill folder:
+## 4. Configure the project
+
+Add `.factory.env` to the project's main checkout:
 
 ```sh
-VERIFY_SKILL=.claude/skills/verify-project
+VERIFY_SKILL=.claude/skills/verify-project   # required
+AGENT_MEMORY_MAX=8G                          # optional
 ```
 
-The verify skill folder contains `SKILL.md` and an executable `verify.sh` with `check` and `test` commands. If the project has no verify skill, use `create-verification-skill` first.
+| Setting | What it does |
+| --- | --- |
+| `VERIFY_SKILL` | Folder with `SKILL.md` and an executable `verify.sh`. `verify.sh` has `check` and `test` commands. No verify skill? Use `create-verification-skill` first. |
+| `AGENT_MEMORY_MAX` | Memory cap for each agent and its child processes. Bytes, or a `K`, `M`, `G` or `T` suffix (base 1024). Omit it for no cap. |
 
-To cap memory for each agent and the commands it starts, add `AGENT_MEMORY_MAX` to `.factory.env`. For example, a Rust project can give each agent and its Cargo processes up to 8 GiB:
+The memory cap needs a systemd user manager and cgroup v2. Each agent then runs in its own scope with swap off. If `systemd-run` is missing, the factory logs one message and runs with no cap.
 
-```sh
-VERIFY_SKILL=.claude/skills/verify-project
-AGENT_MEMORY_MAX=8G
-```
+## 5. Run
 
-Use a positive whole number of bytes or add a `K`, `M`, `G`, or `T` suffix for units based on 1024. With a systemd user manager and cgroup v2, the factory starts each agent in its own scope with swap disabled. If `systemd-run` is missing, the factory logs one message and continues with no cap. Omit the setting to leave agents uncapped.
-
-From the project's clean main checkout, start the agreed ticket set in a detached tmux session:
+Start from the project's clean main checkout:
 
 ```sh
-tmux new-session -d -s factory-feature 'factory run .scratch/<feature>'
+tmux new-session -d -s factory-<feature> 'factory run .scratch/<feature>'
 factory status .scratch/<feature>
 ```
 
-Use the viewer to follow the run, or use `factory status` in the terminal. After fixing a failure, retry the affected tickets, or `set` for a failed set stage:
+Follow the run in the viewer or with `factory status`. After you fix a failure, retry the failed tickets, or `set` for a failed set stage:
 
 ```sh
 factory retry .scratch/<feature> <id>|set...
 ```
 
-The builder builds each ticket with `tdd`, in its own worktree. A built ticket merges into the integration branch without a review. The ticket's builder session resolves a conflict in its merge, and the set's builder session resolves a conflict with `main`. It runs only the tests for the conflicted files.
+## How a run works
 
-The factory has four roles. Each role is `cli:model[:effort]`. Set the environment variable to override a default when you start the factory.
+### Stage 1: build the tickets
 
-| Role | Work | Default |
-| --- | --- | --- |
-| `BUILDER` | Builds, merge conflicts, the proof, and fixes after set reviews with the `poteto-mode` skill | `claude:claude-opus-5-5:medium` |
-| `REVIEWER` | Four set lenses and the interrogate seats | `codex:gpt-6.2-sol:high` |
-| `DESIGN_REVIEWER` | The `thermo-nuclear-code-quality-review` set lens | `claude:claude-opus-5-5:high` |
-| `JUDGE` | The interrogate parent | `claude:claude-opus-5-5:medium` |
+![Ticket stage](docs/diagrams/tickets.svg)
 
-Reviews run at high effort because a missed finding costs a later round. A Claude role reads its skills from `~/.claude/skills/<skill>/SKILL.md`.
+- Each ticket gets its own worktree. The builder builds it with `tdd`.
+- A built ticket merges into `integration/<feature>`. There is no ticket review.
+- A ticket waits until its blocking tickets merge.
+- **Merge conflict:** the ticket's builder session resolves it. A conflict with `main` goes to the set's builder session. Each session runs only the tests for the conflicted files.
 
-After all tickets merge, the factory runs five set lenses. A set lens is one read-only review of `git diff main...HEAD` using one skill:
+### Stage 2: review the set
+
+![Set review loop](docs/diagrams/lenses.svg)
+
+A lens is one read-only review of `git diff main...HEAD` with one skill. Five lenses run in parallel on the same commit.
 
 | Lens | Skill | Role |
 | --- | --- | --- |
@@ -72,16 +97,54 @@ After all tickets merge, the factory runs five set lenses. A set lens is one rea
 | Performance | `performance-optimization` | `REVIEWER` |
 | Tests | `principle-test-behavior-not-implementation` | `REVIEWER` |
 
-Install each skill for the CLI of the role that runs it before you start a run. The preflight stops the run if a skill is missing.
+Each finding is **required** or **optional**. Each report ends with one verdict:
 
-Each lens labels every finding required or optional, as in Google's review practice. Each lens ends its report with `VERDICT: FINDINGS` when a finding is required, `VERDICT: NITS` when every finding is optional, or `VERDICT: CLEAN`. A report with nits starts no fix: the run log names it, and it stays in `factory/logs/` as a follow-up. Reports stay short: each finding gives the file and line, the defect and its effect. A lens names the wider defect when a finding is one case of it, and the fixer fixes every case.
+| Verdict | Meaning | Next |
+| --- | --- | --- |
+| `VERDICT: FINDINGS` | At least one required finding | The set's builder session fixes them |
+| `VERDICT: NITS` | Only optional findings | No fix. The report stays in `factory/logs/` as a follow-up |
+| `VERDICT: CLEAN` | No findings | Final proof |
 
-In each round, all five set lenses review the same integration commit in parallel. The set's builder session gets the reports that have a required finding and fixes them. It gives one line for each finding, and if it finds a finding wrong it gives the reason. The same session runs the proof and its fixes, so it keeps the context of every earlier round. Reviewers always start fresh. A builder session compacts its context at 200k tokens.
+Rules for the loop:
 
-The first round reviews the whole change. Each later round is a check: only the lenses with a required finding run, and each checks that its own required findings are fixed and that the fix made no defect. Any other new finding in a check is optional. A reviewer that looks for new defects in every round finds some in most rounds, so the rounds do not end; a human reviewer also looks once and then checks the answers. A retry continues with a check of the last round. If that round has a missing report, the retry reviews the whole diff with every lens. `factory status` and the timeline show the stage and round. The round number is the number of the lens folder under `logs/set-lenses/`, so it keeps counting across proofs and restarts. The set fails if findings remain after 15 rounds in one lens stage.
+- Each finding gives the file, the line, the defect and its effect. If a finding is one case of a wider defect, the lens names that defect. The fixer fixes every case.
+- The builder answers each finding in one line. If it thinks a finding is wrong, it gives the reason.
+- **Round 1** reviews the whole change.
+- **Later rounds are checks.** Only lenses with a required finding run. Each checks that its findings are fixed and that the fix added no defect. Other new findings are optional. This stops the loop from running forever.
+- The set fails after 15 rounds in one lens stage.
+- The round number is the folder number under `logs/set-lenses/`. It keeps counting across proofs and restarts.
+- A retry starts with a check of the last round. If that round has a missing report, all lenses review the whole diff again.
+- Reviewers always start fresh. The builder session keeps its context across rounds. It compacts at 200k tokens.
 
-When a round has no findings to fix, the builder runs the full test suite and uses the project's verify skill to prove the set on a real instance. The judge then runs `interrogate` with two reviewer seats. Install `interrogate` and `arena` for the judge CLI before you start the run.
+### Stage 3: final proof and landing
 
-The builder fixes every finding that `interrogate` keeps. A proof commit that changes code sends the set back through all five set lenses. They review only the diff since the commit that they passed, not the whole change again. After a merge of `main`, they review the whole change. A commit that changes only `.scratch/`, such as proof evidence, keeps the passed stages. A retry on the same commit reuses a passed verification.
+![Final proof and landing](docs/diagrams/proof.svg)
 
-After the proof passes, the factory fast-forwards local `main`. One commit marks the tickets done and adds the interrogate reports to the ticket set. The reports include the reasons for dropped findings.
+1. The builder runs the full test suite.
+2. The builder proves the set on a real instance with the project's verify skill.
+3. The judge runs `interrogate` with two reviewer seats. The builder fixes every finding that `interrogate` keeps.
+4. The factory fast-forwards local `main`. One commit marks the tickets done and adds the interrogate reports, with the reasons for dropped findings.
+
+When a proof fix changes code, the lenses review the diff since the commit they passed. After a merge of `main`, they review the whole change. A commit that changes only `.scratch/` keeps the passed stages. A retry on the same commit reuses a passed verification.
+
+## Roles
+
+Each role is `cli:model[:effort]`. To change a role, set its environment variable when you start the factory.
+
+| Role | Work | Default |
+| --- | --- | --- |
+| `BUILDER` | Builds, merge conflicts, proof, and fixes after set reviews (with `poteto-mode`) | `claude:claude-opus-5-5:medium` |
+| `REVIEWER` | Four set lenses and the interrogate seats | `codex:gpt-6.2-sol:high` |
+| `DESIGN_REVIEWER` | The `thermo-nuclear-code-quality-review` lens | `claude:claude-opus-5-5:high` |
+| `JUDGE` | The interrogate parent (needs `interrogate` and `arena`) | `claude:claude-opus-5-5:medium` |
+
+Reviews use high effort. A missed finding costs one more round. A Claude role reads its skills from `~/.claude/skills/<skill>/SKILL.md`.
+
+## Diagrams
+
+The diagrams are generated SVG files. To change one, edit [`docs/diagrams/draw.js`](docs/diagrams/draw.js), then run:
+
+```sh
+npm i --prefix "$TMPDIR/rough" roughjs@4.6.6
+NODE_PATH="$TMPDIR/rough/node_modules" node docs/diagrams/draw.js docs/diagrams
+```

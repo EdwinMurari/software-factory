@@ -4,21 +4,20 @@ if [ "${BASH_VERSINFO[0]}" -lt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${
   echo "factory: needs bash 5.1 or later, this is $BASH_VERSION. Install bash 5.1+ (on macOS: brew install bash) and put it first on PATH" >&2
   exit 1
 fi
-# The software factory: take the ready tickets of a ticket set through build and review into one integration branch,
+# The software factory: build the ready tickets of a ticket set and merge them into one integration branch, review it,
 # prove that branch, and land it on local main in one fast-forward.
 #   factory run .scratch/<feature>      (run in the project's main checkout; a Syncthing copy of a Berry project runs on Berry)
 #   factory status .scratch/<feature>   exit 0: every ticket done; 1: a ticket or a set stage failed, or the set is halted; 3: work remains
 #   factory retry .scratch/<feature> <id>|set...
 # Upstream skills own every agent instruction. This script only picks the skill, the worktree and what counts as done.
-# Each ticket passes one review loop before it merges. Each round, three ticket lenses (code-review,
-# thermo-nuclear-code-quality-review and principle-test-behavior-not-implementation) review the same commit in parallel,
-# and the ticket's builder session gets the reports with required findings and fixes them. The loop ends when a round has no required finding.
-# The first round reviews the whole change. A later round is a check: each lens with a required finding checks its own
-# findings and the fix, and looks for nothing else.
-# Each ticket has one builder session: it builds, then makes every fix, so a fix keeps the context of the build. The set
-# has one builder session for its fixes and proof. Reviewers start fresh. A merge conflict gets a new builder session.
-# The reviewer runs the spec and tests ticket lenses,
-# the set lenses and the interrogate seats; the design reviewer runs the code quality lens. The judge runs interrogate.
+# A built ticket merges without a review. After all tickets merge, the set lenses review the whole change in parallel,
+# and the set's builder session gets the reports with required findings and fixes them. The loop ends when a round has
+# no required finding. The first round reviews the whole change. A later round is a check: each lens with a required
+# finding checks its own findings and the fix, and looks for nothing else.
+# The set's builder session makes every fix and the proof, so a fix keeps the context of the earlier rounds. Reviewers
+# start fresh. Each ticket build and each merge conflict gets its own builder session.
+# The reviewer runs the set lenses and the interrogate seats; the design reviewer runs the code quality lens. The judge
+# runs interrogate.
 # Each role is cli:model[:effort].
 set -euo pipefail
 
@@ -35,20 +34,15 @@ MEMINFO="${MEMINFO:-/proc/meminfo}"
 MAX_ROUNDS=15
 # A builder session compacts its context at 200k tokens, so up to 15 fix rounds fit.
 export CLAUDE_CODE_AUTO_COMPACT_WINDOW="${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-200000}"
-# Each ticket round runs these lenses on the ticket branch.
-TICKET_LENS_SKILLS=(
-  code-review
-  thermo-nuclear-code-quality-review
-  principle-test-behavior-not-implementation
-)
-# The set runs these lenses on the full diff from main. The tests lens runs only on tickets, which pass it before they merge.
+# The set runs these lenses on the full diff from main.
 LENS_SKILLS=(
   code-review
   thermo-nuclear-review
   thermo-nuclear-code-quality-review
   performance-optimization
+  principle-test-behavior-not-implementation
 )
-# The extra prompt line of a lens skill, at the ticket and the set stage alike.
+# The extra prompt line of a lens skill.
 declare -A LENS_EXTRA=(
   [principle-test-behavior-not-implementation]="Review the tests in the diff. No tautological test."
   [performance-optimization]="Do not measure or optimise. Check the diff against the patterns that the skill lists."
@@ -118,12 +112,10 @@ timeline() { # ID STAGE ROUND OUTCOME: one appended event
 # ROUND is 0 outside a review loop.
 stage_start() { ticket_state "$1" running "$2" "${3:-0}" && timeline "$1" "$2" "${3:-0}" started; }
 stage_end() { timeline "$1" "$2" "${4:-0}" "${3:-passed}"; }
-# A stage run has one result event. RECORD is snapshot-only when the round already has its result (a ticket fix after
-# its round recorded findings): fail then records the failure in the stage snapshot only.
-fail() { # ID STAGE REASON LOG [ROUND] [RECORD]
+fail() { # ID STAGE REASON LOG [ROUND]
   local rc=0
   ticket_state "$1" failed "$2" "${5:-0}" "$3" "${4:-}" || rc=1
-  [ "${6:-}" = snapshot-only ] || timeline "$1" "$2" "${5:-0}" failed || rc=1
+  timeline "$1" "$2" "${5:-0}" failed || rc=1
   log "$1 failed: $3"; [ "$rc" -eq 0 ] || log "$1: could not record the failure in the evidence"
   return 0
 }
@@ -187,18 +179,17 @@ agent() {
   return "$rc"
 }
 
-# settled ID STAGE AGENT_LOG ROUND [WORKTREE] [RECORD]: after a writing step the worktree is committed and passes the
+# settled ID STAGE AGENT_LOG ROUND [WORKTREE]: after a writing step the worktree is committed and passes the
 # fast check. The worktree is that of ID unless named: a ticket's merge settles in the integration worktree.
-# RECORD goes to fail.
 settled() {
   local wt="${5:-$WORK/$1}" logp="$3-check.log" branch_id=$1 branch
   [ -z "${5:-}" ] || branch_id=set
   branch="$(branch_of "$branch_id")"
   [ "$(git -C "$wt" symbolic-ref --quiet --short HEAD)" = "$branch" ] \
-    || { fail "$1" "$2" "agent left branch $branch" "$3.log" "$4" "${6:-}"; return 1; }
-  [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$1" "$2" "uncommitted or untracked files in $wt" "$3.log" "$4" "${6:-}"; return 1; }
-  (cd "$wt" && "$VERIFY" check) >"$logp" 2>&1 6>&- 7>&- 8>&- || { fail "$1" "$2" "check failed" "$logp" "$4" "${6:-}"; return 1; }
-  [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$1" "$2" "the check left uncommitted or untracked files in $wt" "$logp" "$4" "${6:-}"; return 1; }
+    || { fail "$1" "$2" "agent left branch $branch" "$3.log" "$4"; return 1; }
+  [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$1" "$2" "uncommitted or untracked files in $wt" "$3.log" "$4"; return 1; }
+  (cd "$wt" && "$VERIFY" check) >"$logp" 2>&1 6>&- 7>&- 8>&- || { fail "$1" "$2" "check failed" "$logp" "$4"; return 1; }
+  [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$1" "$2" "the check left uncommitted or untracked files in $wt" "$logp" "$4"; return 1; }
 }
 
 # skill_ref ROLE NAME: Claude needs the path to the installed skill file.
@@ -216,10 +207,10 @@ READ_ONLY="Change no file. End your final message with exactly one line: VERDICT
 # findings stay in the report.
 LENS_VERDICT="Change no file. Keep the report short and precise: for each finding give the file and line, the defect and its effect, with no summary of the change. Approve a change that meets its spec and improves the code, even if it is not perfect. When a finding is one case of a wider defect in the change, name the wider defect. Label each finding required or optional: a required finding must change before merge. End your final message with exactly one line: VERDICT: FINDINGS if a finding is required, VERDICT: NITS if every finding is optional, or VERDICT: CLEAN."
 
-# write_step ID STAGE TASK [ROUND] [LOG] [RECORD]: run the builder session of ID (a ticket or set), to build or to fix
-# a round, and check its worktree. RECORD goes to fail.
+# write_step ID STAGE TASK [ROUND] [LOG]: run the builder session of ID (a ticket or set), to build or to fix a round,
+# and check its worktree.
 write_step() {
-  local id=$1 stage=$2 round=${4:-0} logp="$EVIDENCE/logs/$1-$2" record=${6:-} before test_scope="" fix_skill="" fix_report="" who=builder
+  local id=$1 stage=$2 round=${4:-0} logp="$EVIDENCE/logs/$1-$2" before test_scope="" fix_skill="" fix_report="" who=builder
   [ "$round" -eq 0 ] || { logp+="-r$round-fix"; who=fixer; }
   logp="${5:-$logp}"
   if [ "$stage" = build ] || [ "$round" -gt 0 ]; then test_scope=$'\n'"$WRITING_TESTS"; fi
@@ -230,13 +221,13 @@ write_step() {
     fix_skill="Read $FIX_SKILL and follow it."$'\n'
     fix_report=$'\n'"Keep your final message short: one line for each finding, on what you changed or why the finding is wrong."
   fi
-  agent "$BUILDER" "$WORK/$id" "$logp" "$EVIDENCE/sessions/$id" <<PROMPT || { fail "$id" "$stage" "$who exited non-zero" "$logp.log" "$round" "$record"; return 1; }
+  agent "$BUILDER" "$WORK/$id" "$logp" "$EVIDENCE/sessions/$id" <<PROMPT || { fail "$id" "$stage" "$who exited non-zero" "$logp.log" "$round"; return 1; }
 $fix_skill$3
 Work only in this worktree, on branch $(branch_of "$id"). Commit your work and make $VERIFY check pass. Do not push, touch main or other worktrees, or edit a ticket's Status line.$test_scope$fix_report
 PROMPT
-  settled "$id" "$stage" "$logp" "$round" "" "$record" || return 1
+  settled "$id" "$stage" "$logp" "$round" || return 1
   if [ "$round" -ne 0 ] && [ "$(git -C "$WORK/$id" rev-parse HEAD)" = "$before" ]; then
-    fail "$id" "$stage" "fixer made no commit" "$logp.log" "$round" "$record"; return 1
+    fail "$id" "$stage" "fixer made no commit" "$logp.log" "$round"; return 1
   fi
 }
 
@@ -417,64 +408,6 @@ fix_task() {
   echo "Fix every required finding in $2. Where a finding names a wider defect, fix every case of it in the change. If a finding is wrong, change nothing for it and give the reason in your final message. $3$(earlier_rounds "$1" "$4") A finding that came back was not fixed at its cause: fix the cause."
 }
 
-# review_loop ID: each round runs every ticket lens on the same commit, and the ticket's builder session gets the
-# reports with required findings.
-review_loop() {
-  local id=$1 round=0 ticket specs earlier="" findings="" reviewed="" log n rc fix task
-  local LENS_FINDINGS=() LENS_OPEN=()
-  # The marker is named "lenses", not "review": a review marker of the older one-reviewer factory proves only the spec
-  # review, so it must not skip the three lenses.
-  marker_passed "$id" lenses && return 0
-  ticket="$(rel_file "$id")"
-  specs="The ticket is $ticket and the spec is $SET/spec.md."
-  # A retry continues the round numbers and keeps the earlier reports with findings and the fix reports.
-  # Every reviewer log on disk counts, whatever its name after the round, so reports
-  # of an older factory version (one reviewer, "-rN-1", or a judge's "-rN-ruling") stay in the history.
-  while IFS=$'\t' read -r n _ log; do
-    [ "$n" -le "$round" ] || round=$n
-    if [[ "$log" == *-fix.log ]]; then
-      [ ! -s "${log%.log}.md" ] || earlier="${earlier:+$earlier, }${log%.log}.md"
-      continue
-    fi
-    rc=0; verdict "${log%.log}.md" || rc=$?
-    if [ "$rc" -eq 2 ]; then earlier="${earlier:+$earlier, }${log%.log}.md"; fi
-  done < <(for log in "$EVIDENCE/logs/$id-review-r"*-*.log; do
-      [[ "${log##*/}" =~ ^"$id"-review-r([0-9]+)-(.+)\.log$ ]] || continue
-      case "${BASH_REMATCH[2]}" in
-        fix) printf '%s\t1\t%s\n' "${BASH_REMATCH[1]}" "$log" ;;
-        fix*) ;;
-        *) printf '%s\t0\t%s\n' "${BASH_REMATCH[1]}" "$log" ;;
-      esac
-    done | sort -n -k1,1 -k2,2 -s)
-  [ "$round" -eq 0 ] || open_lenses "$EVIDENCE/logs/$id-review-r$round" "${TICKET_LENS_SKILLS[@]}"
-  while :; do
-    if [ "${#LENS_OPEN[@]}" -eq 0 ]; then
-      LENS_OPEN=("${TICKET_LENS_SKILLS[@]}")
-      task="on git diff $INTEGRATION...HEAD. The spec source is the ticket $ticket. Earlier rounds: ${earlier:-none}."
-    else
-      task="$(check_task "$EVIDENCE/logs/$id-review-r$round" "$reviewed" "$specs")"
-    fi
-    round=$((round + 1))
-    stage_start "$id" review "$round" \
-      && lens_round "$id" review "$round" "$EVIDENCE/logs/$id-review-r$round" "$task" "${LENS_OPEN[@]}" || return 1
-    if [ "${#LENS_FINDINGS[@]}" -eq 0 ]; then
-      stage_end "$id" review clean "$round" && mark_passed "$id" lenses; return
-    fi
-    printf -v findings '%s, ' "${LENS_FINDINGS[@]}"; findings=${findings%, }
-    if [ "$round" -ge "$MAX_ROUNDS" ]; then
-      fail "$id" review "findings remain after $MAX_ROUNDS rounds" "${LENS_FINDINGS[0]}" "$round"; return 1
-    fi
-    # The findings event ends the round and starts its fix: the run viewer draws the fix from it.
-    stage_end "$id" review findings "$round" || return 1
-    reviewed="$(git -C "$WORK/$id" rev-parse HEAD)" || return 1
-    # The findings event is the round's result, so a failed fix goes to the stage snapshot only.
-    write_step "$id" review "$(fix_task "$id" "$findings" "$specs" "$earlier")" "$round" "" snapshot-only || return 1
-    fix="$EVIDENCE/logs/$id-review-r$round-fix.md"
-    earlier="${earlier:+$earlier, }$findings"
-    [ ! -s "$fix" ] || earlier="$earlier, $fix"
-  done
-}
-
 # ---- integration branch ----
 # One integration branch per ticket set, in the worktree $WORK/set. Tickets are cut from its tip and merge back into it.
 # A rerun uses the same branch. Called in the run process before any job starts.
@@ -539,9 +472,8 @@ merge_ticket() {
 
 ticket_job() {
   local id=$1
-  set +m  # The ticket job already has its own process group. Keep all lens agents in it for cleanup.
-  build "$id" && review_loop "$id" \
-    && heartbeat_alive "$id" && merge_ticket "$id"
+  set +m  # The ticket job already has its own process group. Keep its agents in it for cleanup.
+  build "$id" && heartbeat_alive "$id" && merge_ticket "$id"
 }
 
 # ---- set stages: merge main, lenses, proof, land ----
@@ -920,7 +852,7 @@ preflight() {
   VERIFY="$VERIFY_SKILL/verify.sh"   # relative, so it resolves inside each worktree
   local role skill lens_cli judge_cli="${JUDGE%%:*}"
   for role in "$BUILDER" "$REVIEWER" "$DESIGN_REVIEWER" "$JUDGE"; do command -v "${role%%:*}" >/dev/null || die "${role%%:*} CLI not found"; done
-  for skill in "${TICKET_LENS_SKILLS[@]}" "${LENS_SKILLS[@]}"; do
+  for skill in "${LENS_SKILLS[@]}"; do
     lens_cli="$(lens_role "$skill")"; lens_cli="${lens_cli%%:*}"
     installed_skill_file "$lens_cli" "$skill" >/dev/null || die "missing lens skill $skill for $lens_cli on this host"
   done
@@ -1172,13 +1104,13 @@ case "${1:-}" in
 usage: factory run|status <ticket-set>
        factory retry <ticket-set> <id>|set...
 
-Each ticket passes one review loop before it merges. Each round, three ticket lenses review the same commit in
-parallel: code-review, thermo-nuclear-code-quality-review and principle-test-behavior-not-implementation. A lens
-ends with FINDINGS (a finding is required), NITS (every finding is optional) or CLEAN. The builder session of the ticket
-fixes the required findings. The loop ends when a round has no required finding, or fails at round 15,
-counted across retries. The first round reviews the whole change; a later round only checks the findings and their fix.
-Override the roles with BUILDER (builds, proofs, review fixes and merge conflicts), REVIEWER (the spec and tests lenses, the
-set lenses and interrogate seats), DESIGN_REVIEWER (the code quality lens) or JUDGE (interrogate).
+A built ticket merges into the integration branch without a review. Then five set lenses review the whole change in
+parallel: code-review, thermo-nuclear-review, thermo-nuclear-code-quality-review, performance-optimization and
+principle-test-behavior-not-implementation. A lens ends with FINDINGS (a finding is required), NITS (every finding is
+optional) or CLEAN. The set's builder session fixes the required findings. The loop ends when a round has no required
+finding, or fails at round 15. The first round reviews the whole change; a later round only checks the findings and
+their fix. Override the roles with BUILDER (builds, proofs, review fixes and merge conflicts), REVIEWER (the set lenses
+and interrogate seats), DESIGN_REVIEWER (the code quality lens) or JUDGE (interrogate).
 Use cli:model[:effort] for each role.
 USAGE
      exit 2 ;;

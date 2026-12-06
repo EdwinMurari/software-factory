@@ -52,8 +52,7 @@ fi
 cd "$dir" || exit 1
 case "$p" in
   "Read "*"/interrogate/SKILL.md and follow it."*) kind=interrogate ;;
-  # A set lens runs in the set worktree, a ticket lens in the ticket worktree.
-  *"VERDICT:"*) if [ "${PWD##*/}" = set ]; then kind=lens; else kind=review; fi ;;
+  *"VERDICT:"*) kind=lens ;;
   *"Fix every "*"finding"*) kind=fix ;;
   *"Prove the ticket"*) kind=proof ;;
   *"Resolve the merge conflicts"*) kind=merge ;;
@@ -96,7 +95,7 @@ result="$(run_fake() {
     printf 'VERDICT: CLEAN\n'
     return
   fi
-  if [ "$kind" = review ] || [ "$kind" = lens ]; then
+  if [ "$kind" = lens ]; then
     # Only the part before the diff names the skill: the rest of the prompt can name the earlier reports of other lenses.
     case "$kind:${p%%git diff*}" in
       lens:*"code-review"*) skill=scope ;;
@@ -104,25 +103,8 @@ result="$(run_fake() {
       lens:*"thermo-nuclear-code-quality-review"*) skill=quality ;;
       lens:*"performance-optimization"*) skill=performance ;;
       lens:*"principle-test-behavior-not-implementation"*) skill=tests ;;
-      review:*"thermo-nuclear-code-quality-review"*) skill=review-quality ;;
-      review:*"principle-test-behavior-not-implementation"*) skill=review-tests ;;
-      review:*"code-review"*) skill=review-scope ;;
       *) echo "unexpected lens prompt" >&2; exit 1 ;;
     esac
-    if [ "$kind" = review ]; then
-      printf '%s\n' "$p" >>"$FAKE_STATE/prompt-${dir##*/}-$skill"
-      git rev-parse HEAD >>"$FAKE_STATE/head-${dir##*/}-$skill"
-      # TICKET_LENS_BARRIER=1 holds each ticket lens until all of them have started.
-      if [ "${TICKET_LENS_BARRIER:-}" = 1 ]; then
-        touch "$FAKE_STATE/ticket-lens-started-$skill"
-        while [ ! -e "$FAKE_STATE/ticket-lens-release" ]; do sleep 0.05; done
-      fi
-      # TICKET_LENS_HOLD=<skill> holds that one ticket lens until the test releases it.
-      if [ "${TICKET_LENS_HOLD:-}" = "$skill" ]; then
-        touch "$FAKE_STATE/ticket-lens-held"
-        while [ ! -e "$FAKE_STATE/ticket-lens-hold-release" ]; do sleep 0.05; done
-      fi
-    fi
     if [ "$kind" = lens ]; then
       printf '%s\n' "$p" >>"$FAKE_STATE/prompt-${SET_NAME:-feat}-$skill"
       git rev-parse HEAD >>"$FAKE_STATE/head-${SET_NAME:-feat}-$skill"
@@ -132,10 +114,10 @@ result="$(run_fake() {
       fi
     fi
     # Review: RV is a list of KEY=ACTION, KEY = skill/model/round. Default CLEAN. Actions: CLEAN FINDINGS NOVERDICT EDIT COMMIT.
-    if [ "$kind" = lens ]; then skill="${SET_NAME:-feat}-$skill"; fi
+    skill="${SET_NAME:-feat}-$skill"
     n=$(( $(cat "$FAKE_STATE/cnt-$skill-$model" 2>/dev/null || echo 0) + 1 )); echo $n >"$FAKE_STATE/cnt-$skill-$model"
-    # REVIEW_BARRIER=1 holds the first review; REVIEW_BARRIER=<ticket> holds only that ticket's review.
-    if [ -n "${REVIEW_BARRIER:-}" ] && { [ "$REVIEW_BARRIER" = 1 ] || [ "$REVIEW_BARRIER" = "${dir##*/}" ]; }; then
+    # REVIEW_BARRIER=1 holds the first lens.
+    if [ "${REVIEW_BARRIER:-}" = 1 ]; then
       touch "$FAKE_STATE/review-started"
       while [ ! -e "$FAKE_STATE/review-release" ]; do sleep 0.1; done
     fi
@@ -317,7 +299,7 @@ echo base >shared.txt; git add -A; git commit -qm config
 REQUIRE_SCOPE=1 FAKE=conflict RV='feat-performance/gpt-6.2-sol/1=FINDINGS' run
 check "the capped run lands after scoped worker, judge and seat launches" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
-  [ "$(sort -u "$T/scoped-agents")" = "$(printf "%s\n" build fix interrogate lens merge proof review seat)" ] &&
+  [ "$(sort -u "$T/scoped-agents")" = "$(printf "%s\n" build fix interrogate lens merge proof seat)" ] &&
   [ "$(grep -cx seat "$T/scoped-agents")" -eq 2 ]
 '
 setup; run
@@ -450,14 +432,7 @@ setup; rm -f "$T/review-started" "$T/review-release"
 for _ in $(seq 100); do [ -e "$T/review-started" ] && break; sleep 0.1; done
 kill -TERM "$runner"; wait "$runner" || true
 run
-check "interrupted review resumes without rebuilding" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/cnt-review-scope-gpt-6.2-sol)\" = 3 ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
-setup; rm -f "$T/review-started" "$T/review-release"
-(cd "$T/proj" && REVIEW_BARRIER=02 exec "${F[@]}" run "$S") >"$T/interrupted-review.log" 2>&1 & runner=$!
-for _ in $(seq 100); do [ -e "$T/review-started" ] && break; sleep 0.1; done
-kill -TERM "$runner"; wait "$runner" || true
-tip_before="$(git -C "$T/proj" rev-parse integration/feat)"
-run
-check "a rerun uses the same integration branch and does not repeat the merged ticket" "[ $rc -eq 0 ] && [ \"\$(st 01)\$(st 02)\" = donedone ] && git -C $T/proj merge-base --is-ancestor $tip_before main && [ \"\$(cat $T/cnt-review-scope-gpt-6.2-sol)\" = 3 ] && [ \$(jq -s '[.[] | select(.ticket == \"01\" and .stage == \"merge\" and .outcome == \"passed\")] | length' $E/timeline.jsonl) = 1 ]"
+check "interrupted review resumes without rebuilding" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/cnt-feat-scope-gpt-6.2-sol)\" = 2 ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
 
 echo "== Git killed after fast-forward"
 setup; rm -f "$T/main-checked"
@@ -555,241 +530,36 @@ echo "VERIFY_SKILL=$T/proj" >.factory.env; git add -A; git commit -qm rootskill
 FAKE=breakverify run; unset FAKE
 check "root skill: a branch that breaks verify.sh never reaches main" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \$(git -C $T/proj rev-list --count main) = 2 ]"
 
-echo "== ticket lenses"
 M=gpt-6.2-sol O=claude-opus-5-5
-setup
-(cd "$T/proj" && TICKET_LENS_BARRIER=1 exec "${F[@]}" run "$S") >"$T/run.log" 2>&1 & runner=$!
-for _ in $(seq 100); do
-  [ -f "$T/ticket-lens-started-review-scope" ] && [ -f "$T/ticket-lens-started-review-quality" ] && [ -f "$T/ticket-lens-started-review-tests" ] && break
-  kill -0 "$runner" 2>/dev/null || break
-  sleep 0.05
-done
-check "all three ticket lenses start on the same commit" '
-  [ -f "$T/ticket-lens-started-review-scope" ] && [ -f "$T/ticket-lens-started-review-quality" ] && [ -f "$T/ticket-lens-started-review-tests" ] &&
-    [ "$(cat "$T"/head-01-review-* | sort -u | wc -l)" -eq 1 ]
-'
-touch "$T/ticket-lens-release"; wait "$runner"; rc=$?
-check "three clean lenses on the same commit merge the ticket in one round" '
-  [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
-    [ "$(jq -rs "map(select(.ticket == \"01\" and .stage == \"review\") | (.round|tostring) + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "1:started 1:clean" ]
-'
-check "each ticket lens gets the spec prompt, its skill and its role" '
-  ticket="$S/issues/01-t.md" &&
-    [ "$(cat "$T/prompt-01-review-scope")" = "$(printf "Use the code-review skill on git diff integration/feat...HEAD. The spec source is the ticket %s. Earlier rounds: none.\nChange no file. Keep the report short and precise: for each finding give the file and line, the defect and its effect, with no summary of the change. Approve a change that meets its spec and improves the code, even if it is not perfect. When a finding is one case of a wider defect in the change, name the wider defect. Label each finding required or optional: a required finding must change before merge. End your final message with exactly one line: VERDICT: FINDINGS if a finding is required, VERDICT: NITS if every finding is optional, or VERDICT: CLEAN." "$ticket")" ] &&
-    [ "$(cat "$T/prompt-01-review-quality")" = "$(printf "Use the skill at %s on git diff integration/feat...HEAD. The spec source is the ticket %s. Earlier rounds: none.\nChange no file. Keep the report short and precise: for each finding give the file and line, the defect and its effect, with no summary of the change. Approve a change that meets its spec and improves the code, even if it is not perfect. When a finding is one case of a wider defect in the change, name the wider defect. Label each finding required or optional: a required finding must change before merge. End your final message with exactly one line: VERDICT: FINDINGS if a finding is required, VERDICT: NITS if every finding is optional, or VERDICT: CLEAN." "$HOME/.claude/skills/thermo-nuclear-code-quality-review/SKILL.md" "$ticket")" ] &&
-    [ "$(cat "$T/prompt-01-review-tests")" = "$(printf "Use the principle-test-behavior-not-implementation skill on git diff integration/feat...HEAD. The spec source is the ticket %s. Earlier rounds: none.\nReview the tests in the diff. No tautological test.\nChange no file. Keep the report short and precise: for each finding give the file and line, the defect and its effect, with no summary of the change. Approve a change that meets its spec and improves the code, even if it is not perfect. When a finding is one case of a wider defect in the change, name the wider defect. Label each finding required or optional: a required finding must change before merge. End your final message with exactly one line: VERDICT: FINDINGS if a finding is required, VERDICT: NITS if every finding is optional, or VERDICT: CLEAN." "$ticket")" ] &&
-    [ "$(cat "$T/cnt-review-scope-$M") $(cat "$T/cnt-review-quality-$O") $(cat "$T/cnt-review-tests-$M")" = "2 2 2" ]
-'
-check "each ticket lens writes its own log and report named by ticket, round and skill" '
-  (for skill in code-review thermo-nuclear-code-quality-review principle-test-behavior-not-implementation; do
-    [ -f "$E/logs/01-review-r1-$skill.log" ] && [ "$(tail -n 1 "$E/logs/01-review-r1-$skill.md")" = "VERDICT: CLEAN" ] || exit 1
-  done)
-'
-
-setup; CLAUDE_EARLY_RESULT=1 run
-check "a Claude agent resumed by a late background task is judged by its last result" '
-  [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] && [ "$(grep -c "^VERDICT:" "$E/logs/01-review-r1-thermo-nuclear-code-quality-review.md")" -eq 1 ]
-'
-
 FIX_RULES="Where a finding names a wider defect, fix every case of it in the change. If a finding is wrong, change nothing for it and give the reason in your final message."
 CHECK_RULES="For each required finding in your report, say if it is fixed or if the fixer's reason holds. A defect that the fix made is a required finding. Any other new finding is optional."
-setup; RV="review-scope/$M/1=FINDINGS review-quality/$O/1=FINDINGS review-scope/$M/2=FINDINGS" run
-r="$E/logs/01-review-r"
-check "the build session of the ticket fixes the reports with findings of each round" '
-  [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
-    [ "$(sed -n 1p "$T/prompt-01-fix")" = "Read $HOME/.claude/skills/poteto-mode/SKILL.md and follow it." ] &&
-    ! grep -q "poteto-mode" "$T/prompt-01-build" &&
-    [ "$(sed -n 2p "$T/prompt-01-fix")" = "Fix every required finding in ${r}1-code-review.md, ${r}1-thermo-nuclear-code-quality-review.md. $FIX_RULES The ticket is $S/issues/01-t.md and the spec is $S/spec.md. A finding that came back was not fixed at its cause: fix the cause." ] &&
-    grep -qFx "Fix every required finding in ${r}2-code-review.md. $FIX_RULES The ticket is $S/issues/01-t.md and the spec is $S/spec.md. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-01-fix" &&
-    [ "$(grep -c "^Fix every required finding" "$T/prompt-01-fix")" -eq 2 ] &&
-    [ "$(grep -Fxc "Keep your final message short: one line for each finding, on what you changed or why the finding is wrong." "$T/prompt-01-fix")" -eq 2 ] &&
-    id="$(cat "$E/sessions/01")" && [ -n "$id" ] &&
-    [ "$(grep " 01$" "$T/sessions.log")" = "$(printf -- "--session-id %s 01\n--resume %s 01\n--resume %s 01" "$id" "$id" "$id")" ]
-'
-check "every builder session compacts at 200k tokens" '
-  [ "$(sort -u "$T/compact.log")" = 200000 ] && ! grep "^codex " "$T/cli.log" | grep -vq "model_auto_compact_token_limit=200000"
-'
-check "after a fix only the lenses with a required finding check the new commit" '
-  [ "$(sort -u "$T/head-01-review-scope" | wc -l)" -eq 3 ] && [ "$(wc -l <"$T/head-01-review-scope")" -eq 3 ] &&
-    [ "$(wc -l <"$T/head-01-review-quality")" -eq 2 ] && [ "$(wc -l <"$T/head-01-review-tests")" -eq 1 ] &&
-    cmp -s <(sed -n 1,2p "$T/head-01-review-scope") "$T/head-01-review-quality" &&
-    [ ! -e "${r}2-principle-test-behavior-not-implementation.md" ] && [ ! -e "${r}3-thermo-nuclear-code-quality-review.md" ]
-'
-check "the timeline has one started and one result event for each review round" '
-  [ "$(jq -rs "map(select(.ticket == \"01\" and .stage == \"review\") | (.round|tostring) + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "1:started 1:findings 2:started 2:findings 3:started 3:clean" ]
-'
-check "each ticket fix starts after its round recorded findings, so the run viewer can show the fix" '
-  [ "$(jq -rs "map(.stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")" "$T/timeline-at-fix-01")" = "review:1:findings review:2:findings" ]
-'
-
-# The factory waits for the spec lens first. It crashes, while the tests lens is held until the test releases it.
-setup
-(cd "$T/proj" && RV="review-scope/$M/1=CRASH" TICKET_LENS_HOLD=review-tests exec "${F[@]}" run "$S") >"$T/run.log" 2>&1 & runner=$!
-for _ in $(seq 200); do
-  [ -f "$T/ticket-lens-held" ] && grep -qs 'reviewer diagnostic' "$E/logs/01-review-r1-code-review.log" && break
-  kill -0 "$runner" 2>/dev/null || break
-  sleep 0.05
-done
-# A factory that stops waiting at the first crash records the failure now. Give it time to do so.
-for _ in $(seq 20); do [ "$(jq -r '."01".state' "$E/stage.json")" = failed ] && break; sleep 0.1; done
-check "a crashed lens records no failure while another lens still runs" '
-  [ -f "$T/ticket-lens-held" ] && grep -qs "reviewer diagnostic" "$E/logs/01-review-r1-code-review.log" &&
-    [ "$(jq -r ".\"01\".state" "$E/stage.json")" = running ]
-'
-touch "$T/ticket-lens-hold-release"; wait "$runner"; rc=$?
-check "a crashed lens fails the ticket after the other two lenses have ended" '
-  [ "$rc" -ne 0 ] && [ "$(st 01)" = ready-for-agent ] &&
-    [ "$(jq -r ".\"01\".state" "$T/snap-review-tests-1-$M")" = running ] &&
-    jq -e ".\"01\" | .state == \"failed\" and .stage == \"review\" and .round == 1 and .reason == \"a reviewer exited non-zero\" and .log == \"$E/logs/01-review-r1-code-review.log\"" "$E/stage.json" >/dev/null &&
-    [ "$(tail -n 1 "$E/logs/01-review-r1-thermo-nuclear-code-quality-review.md")" = "VERDICT: CLEAN" ] &&
-    [ "$(tail -n 1 "$E/logs/01-review-r1-principle-test-behavior-not-implementation.md")" = "VERDICT: CLEAN" ] &&
-    [ ! -e "$T/prompt-01-fix" ]
-'
-for action in NOVERDICT EDIT; do
-  setup; RV="review-tests/$M/1=$action" run
-  check "a tests lens that returns $action fails the ticket before a fix" '
-    [ "$rc" -ne 0 ] && [ "$(st 01)" = ready-for-agent ] && [ ! -e "$T/prompt-01-fix" ] &&
-      jq -e ".\"01\" | .state == \"failed\" and .stage == \"review\" and .round == 1" "$E/stage.json" >/dev/null
-  '
-done
-
-echo "== ticket review loop"
-M=gpt-6.2-sol
-setup; RV="review-scope/$M/1=FINDINGS review-scope/$M/2=FINDINGS" run
-check "one loop passes after two fixes and the ticket lands" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Fix$') = 2 ]"
-check "fixes resume on the builder model by default" "[ \"\$(grep -c 'claude.*--model claude-opus-5-5 --effort medium.* --resume ' $T/cli.log)\" = 2 ] && ! grep -q 'codex.*model_reasoning_effort=\"medium\"' $T/cli.log"
-check "no judge runs, and a later round checks the findings and the fix, not the whole change" '
-  [ ! -e "$T/prompt-01-ruling" ] && [ ! -e "$E/logs/01-review-r1-ruling.md" ] &&
-    [ "$(grep -c "^Use the code-review skill on git diff integration/feat\.\.\.HEAD\." "$T/prompt-01-review-scope")" -eq 1 ] &&
-    grep -qFx "Use the code-review skill to check a fix. Do not review the whole change again. Your last report is $E/logs/01-review-r1-code-review.md. The fix is git diff $(sed -n 1p "$T/head-01-review-scope")..HEAD. The fixer'"'"'s answer is $E/logs/01-review-r1-fix.md. $CHECK_RULES The ticket is $S/issues/01-t.md and the spec is $S/spec.md." "$T/prompt-01-review-scope" &&
-    grep -qF "Your last report is $E/logs/01-review-r2-code-review.md. The fix is git diff $(sed -n 2p "$T/head-01-review-scope")..HEAD. The fixer'"'"'s answer is $E/logs/01-review-r2-fix.md." "$T/prompt-01-review-scope"
-'
-check "timeline shows only the code review before merge" "[ \"\$(jq -rs 'map(select(.ticket == \"01\" and .outcome != \"started\") | .stage + \":\" + (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'build:0:passed review:1:findings review:2:findings review:3:clean merge:0:passed' ] && [ \"\$(jq -rs 'map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = 'lenses:clean proof:passed land:passed' ]"
-check "snapshot showed the loop and round while reviewing" "[ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $T/snap-review-scope-1-$M)\" = runningreview1 ] && [ \"\$(jq -r '.\"01\" | .stage + (.round|tostring)' $T/snap-review-scope-2-$M)\" = review2 ]"
-check "ticket review uses the integration diff and the ticket as its spec" "grep -qFx 'Use the code-review skill on git diff integration/feat...HEAD. The spec source is the ticket $S/issues/01-t.md. Earlier rounds: none.' $T/prompt-01-review"
-check "the builder builds with the tdd skill and the agreed inputs" "grep -qFx 'Use the skill at $HOME/.claude/skills/tdd/SKILL.md to build the ticket $S/issues/01-t.md. The spec is $S/spec.md. The agreed seams are in the spec'\"'\"'s testing decisions. Ask no question.' $T/prompt-01-build"
-check "build and fix limit tests to their changes" "grep -qFx 'Run only the tests that you add or change. The full test suite runs in a later stage.' $T/prompt-01-build && [ \"\$(grep -Fxc 'Run only the tests that you add or change. The full test suite runs in a later stage.' $T/prompt-01-fix)\" = 2 ] && ! grep -Eq 'poteto mode|verify.sh test|tautological' $T/prompt-01-build $T/prompt-01-fix"
-setup; FIX_REPLY="Finding 1 is wrong: the spec allows it." RV="review-scope/$M/1=FINDINGS" run
-check "the reason that a fixer gives for a finding it does not fix reaches the next round" '
-  [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
-    grep -qFx "Finding 1 is wrong: the spec allows it." "$E/logs/01-review-r1-fix.md" &&
-    grep -qF "The fixer'"'"'s answer is $E/logs/01-review-r1-fix.md. For each required finding in your report, say if it is fixed or if the fixer'"'"'s reason holds." "$T/prompt-01-review-scope"
-'
-
-
-setup; RV="review-scope/$M/1=FINDINGS review-scope/$M/2=FINDINGS review-scope/$M/3=CRASH" run
-grep '^Use ' "$T/prompt-01-review-scope" >"$T/scopes"
-check "the first ticket round reviews the whole change, and each later round is a check" '
-  [ "$rc" -ne 0 ] && [ "$(wc -l <"$T/scopes")" -eq 3 ] &&
-    [ "$(grep -c "^Use the code-review skill on git diff integration/feat\.\.\.HEAD\. The spec source" "$T/scopes")" -eq 1 ] &&
-    [ "$(grep -c "^Use the code-review skill to check a fix\. " "$T/scopes")" -eq 2 ]
-'
-(cd "$T/proj" && "${F[@]}" retry "$S" 01) >/dev/null 2>&1
-run
-check "a retry after a round with a missing report reviews the whole change with every lens" '
-  [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
-    grep "^Use " "$T/prompt-01-review-scope" | sed -n 4p | grep -q "^Use the code-review skill on git diff integration/feat\.\.\.HEAD\. The spec source" &&
-    [ "$(wc -l <"$T/head-01-review-tests")" -eq 2 ]
-'
-setup; RV="feat-scope/$M/1=FINDINGS feat-scope/$M/2=FINDINGS" run
-grep '^Use ' "$T/prompt-feat-scope" >"$T/scopes"
-check "the first set round reviews the whole change, and each later round is a check" '
-  [ "$rc" -eq 0 ] && [ "$(wc -l <"$T/scopes")" -eq 3 ] &&
-    [ "$(grep -c "^Use the code-review skill to review git diff main\.\.\.HEAD\. Report on" "$T/scopes")" -eq 1 ] &&
-    grep -qFx "Use the code-review skill to check a fix. Do not review the whole change again. Your last report is $E/logs/set-lenses/000002/r2-code-review.md. The fix is git diff $(sed -n 2p "$T/head-feat-scope")..HEAD. The fixer'"'"'s answer is $E/logs/set-lenses/000002/fix.md. $CHECK_RULES The spec is $S/spec.md and the tickets are in $S/issues." "$T/scopes"
-'
-
-setup; RV="review-scope/$M/1=EDIT" run
-check "reviewer that edits the worktree fails the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + .stage + (.round|tostring)' $E/stage.json)\" = failedreview1 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'changed HEAD or the worktree'"
-setup; RV="review-scope/$M/1=COMMIT" run
-check "reviewer that changes HEAD fails before merge" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + .stage' $E/stage.json)\" = failedreview ]"
-for action in SWITCH DETACH; do
-  setup; RV="review-scope/$M/1=$action" run
-  check "reviewer $action at the same commit fails before landing" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'changed HEAD or the worktree'"
-done
-
-setup; RV="review-scope/$M/1=CRASH" run
-check "reviewer's crash names its diagnostic log" "[ $rc -ne 0 ] && [ \"\$(jq -r '.\"01\".log' $E/stage.json)\" = $E/logs/01-review-r1-code-review.log ] && grep -q 'reviewer diagnostic' \"\$(jq -r '.\"01\".log' $E/stage.json)\""
-setup; RV="review-scope/$M/1=NOVERDICT" run
-check "missing verdict fails the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && jq -r '.\"01\".reason' $E/stage.json | grep -q VERDICT && [ -s \"\$(jq -r '.\"01\".log' $E/stage.json)\" ]"
-for action in EXTRA DUPLICATE; do
-  setup; RV="review-scope/$M/1=$action" run
-  check "$action verdict fails the ticket" "[ $rc -ne 0 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q VERDICT"
-done
-setup; RV="review-scope/$M/1=FINDINGS" NO_FIX_COMMIT=1 run
-check "fixer must commit its changes, and its failure adds no second result to the round" "[ $rc -ne 0 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q 'fixer made no commit' && [ \"\$(jq -rs 'map(select(.ticket == \"01\" and .stage == \"review\") | (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = '1:started 1:findings' ]"
-setup; RV="$(for r in $(seq 1 15); do printf "review-scope/%s/%s=FINDINGS " "$M" "$r"; done)" run
-check "findings after 15 rounds fail the ticket" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\" | .state + (.round|tostring)' $E/stage.json)\" = failed15 ] && jq -r '.\"01\".reason' $E/stage.json | grep -q '15 rounds' && [ \$(git -C $T/proj log --all --format=%s | grep -c '^Fix$') = 14 ] && [ \"\$(cat $T/cnt-review-quality-claude-opus-5-5) \$(cat $T/cnt-review-tests-$M)\" = '1 1' ] && [ \"\$(jq -rs 'map(select(.ticket == \"01\" and .stage == \"review\" and .round >= 14) | (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = '14:started 14:findings 15:started 15:failed' ]"
-
-(cd "$T/proj" && "${F[@]}" retry "$S" 01) >/dev/null 2>&1
-RV="review-scope/$M/16=FINDINGS" run
-check "the round limit holds across a retry: one more review, no new fix" "[ $rc -ne 0 ] && [ \"\$(jq -r '.\"01\" | .state + (.round|tostring)' $E/stage.json)\" = failed16 ] && [ \$(git -C $T/proj log --all --format=%s | grep -c '^Fix$') = 14 ] && grep -qFx \"Use the code-review skill to check a fix. Do not review the whole change again. Your last report is $E/logs/01-review-r15-code-review.md. $CHECK_RULES The ticket is $S/issues/01-t.md and the spec is $S/spec.md.\" $T/prompt-01-review-scope && [ \"\$(cat $T/cnt-review-tests-$M)\" = 1 ]"
-
-setup; RV="review-quality/$O/1=NITS" run
-check "a report with only optional improvements passes the ticket without a fix" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ ! -e $T/prompt-01-fix ] && [ \"\$(jq -rs 'map(select(.ticket == \"01\" and .stage == \"review\") | (.round|tostring) + \":\" + .outcome) | join(\" \")' $E/timeline.jsonl)\" = '1:started 1:clean' ]"
-check "the run log names the report that holds optional improvements" "grep -qF 'optional improvements in $E/logs/01-review-r1-thermo-nuclear-code-quality-review.md' $T/run.log"
-setup; RV="feat-quality/$O/1=NITS" run
-check "set lenses with only optional improvements start no fix" "[ $rc -eq 0 ] && [ ! -e $T/prompt-set-fix ] && [ \"\$(st 01)\" = done ]"
-
-setup; RV="review-scope/$M/1=FINDINGS review-scope/$M/2=CRASH" run
-first_report="$E/logs/01-review-r1-code-review.md"
-(cd "$T/proj" && "${F[@]}" retry "$S" 01); retry_rc=$?
-RV="review-scope/$M/3=FINDINGS" run
-check "retry keeps earlier ticket findings, and its fix resumes the build session" '
-  [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] &&
-  grep -qF "FINDING-$M-review-scope-r1" "$first_report" &&
-  grep -qFx "Fix every required finding in $E/logs/01-review-r3-code-review.md. $FIX_RULES The ticket is $S/issues/01-t.md and the spec is $S/spec.md. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-01-fix" &&
-  [ "$(grep -c -- "^--resume $(cat "$E/sessions/01") 01$" "$T/sessions.log")" -eq 2 ] &&
-  grep -qFx "Use the code-review skill on git diff integration/feat...HEAD. The spec source is the ticket $S/issues/01-t.md. Earlier rounds: $first_report, $E/logs/01-review-r1-fix.md." "$T/prompt-01-review-scope" &&
-  [ "$(jq -rs "map(select(.ticket == \"01\" and .stage == \"review\") | (.round|tostring) + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "1:started 1:findings 2:started 2:failed 3:started 3:findings 4:started 4:clean" ]
-'
-
-setup; RV="review-scope/$M/1=FINDINGS review-scope/$M/2=CRASH" run
-# An older factory named its one review report 01-review-rN-1. Retry must keep it in the history.
-for ext in log md; do
-  mv "$E/logs/01-review-r1-code-review.$ext" "$E/logs/01-review-r1-1.$ext"
-  rm -f "$E/logs/01-review-r1-thermo-nuclear-code-quality-review.$ext" "$E/logs/01-review-r1-principle-test-behavior-not-implementation.$ext"
-done
-rm -f "$E/sessions/01"
-(cd "$T/proj" && "${F[@]}" retry "$S" 01); retry_rc=$?
-RV="review-scope/$M/3=FINDINGS" run
-check "retry of an older factory run gives a new fix session the earlier findings in their old report names" '
-  [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] &&
-  grep -qFx "Fix every required finding in $E/logs/01-review-r3-code-review.md. $FIX_RULES The ticket is $S/issues/01-t.md and the spec is $S/spec.md. Earlier rounds: $E/logs/01-review-r1-1.md, $E/logs/01-review-r1-fix.md. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-01-fix"
-'
-
-setup; RV="review-quality/$O/1=CRASH" run
-# The older one-reviewer factory wrote this marker when its spec review passed.
-git -C "$T/work/proj/feat/01" rev-parse HEAD >"$E/markers/01-review"
-(cd "$T/proj" && "${F[@]}" retry "$S" 01); retry_rc=$?
-run
-check "a review marker of the older factory does not skip the three lenses" '
-  [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
-    [ "$(cat "$T/head-01-review-scope" "$T/head-01-review-quality" "$T/head-01-review-tests" | wc -l)" -eq 6 ] &&
-    [ -f "$E/logs/01-review-r2-thermo-nuclear-code-quality-review.md" ] && [ -f "$E/logs/01-review-r2-principle-test-behavior-not-implementation.md" ]
+setup; CLAUDE_EARLY_RESULT=1 run
+check "a Claude agent resumed by a late background task is judged by its last result" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] && [ "$(grep -c "^VERDICT:" "$E/logs/set-lenses/000001/r1-thermo-nuclear-code-quality-review.md")" -eq 1 ]
 '
 
 echo "== lens rounds"
 setup
 (cd "$T/proj" && LENS_BARRIER=1 exec "${F[@]}" run "$S") >"$T/run.log" 2>&1 & runner=$!
 for _ in $(seq 100); do
-  [ -f "$T/lens-started-scope" ] && [ -f "$T/lens-started-defects" ] && [ -f "$T/lens-started-quality" ] && [ -f "$T/lens-started-performance" ] && break
+  [ -f "$T/lens-started-scope" ] && [ -f "$T/lens-started-defects" ] && [ -f "$T/lens-started-quality" ] && [ -f "$T/lens-started-performance" ] && [ -f "$T/lens-started-tests" ] && break
   kill -0 "$runner" 2>/dev/null || break
   sleep 0.05
 done
 status="$(cd "$T/proj" && "${F[@]}" status "$S")"; status_rc=$?
-check "all four set lenses start on the same commit before verification" "[ -f $T/lens-started-scope ] && [ -f $T/lens-started-defects ] && [ -f $T/lens-started-quality ] && [ -f $T/lens-started-performance ] && [ \$(sort -u $T/head-feat-* | wc -l) = 1 ] && [ ! -e $T/prove.log ]"
+check "all five set lenses start on the same commit before verification" "[ -f $T/lens-started-tests ] && [ -f $T/lens-started-scope ] && [ -f $T/lens-started-defects ] && [ -f $T/lens-started-quality ] && [ -f $T/lens-started-performance ] && [ \$(sort -u $T/head-feat-* | wc -l) = 1 ] && [ ! -e $T/prove.log ]"
 check "running set status shows the lens round" "[ $status_rc = 3 ] && grep -qFx 'set: running: lenses, round 1' <<<'$status'"
 touch "$T/lens-release"; wait "$runner"; rc=$?
 check "clean lenses allow verification and landing" "[ $rc = 0 ] && [ \"\$(st 01)\$(st 02)\" = donedone ] && jq -se 'map(select(.ticket == \"set\" and .outcome != \"started\")) | .[0] | .stage == \"lenses\" and .round == 1 and .outcome == \"clean\"' $E/timeline.jsonl >/dev/null"
 
-check "no set lens round starts the tests lens" '[ ! -e "$T/lens-started-tests" ] && [ ! -e "$T/prompt-feat-tests" ] && ! ls "$E"/logs/set-lenses/*/r*-principle-test-behavior-not-implementation.* >/dev/null 2>&1'
 check "each lens gets the specified skill and the full-set prompt" '
-  (for pair in scope:code-review defects:thermo-nuclear-review quality:thermo-nuclear-code-quality-review performance:performance-optimization; do
+  (for pair in scope:code-review defects:thermo-nuclear-review quality:thermo-nuclear-code-quality-review performance:performance-optimization tests:principle-test-behavior-not-implementation; do
     ref="the ${pair#*:} skill"; [ "${pair%:*}" != quality ] || ref="the skill at $HOME/.claude/skills/${pair#*:}/SKILL.md"
     grep -qFx "Use $ref to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. The spec is $S/spec.md and the tickets are in $S/issues. Earlier rounds: none." "$T/prompt-feat-${pair%:*}" || exit 1
   done) &&
-    grep -qFx "Do not measure or optimise. Check the diff against the patterns that the skill lists." "$T/prompt-feat-performance"
+    grep -qFx "Do not measure or optimise. Check the diff against the patterns that the skill lists." "$T/prompt-feat-performance" &&
+    grep -qFx "Review the tests in the diff. No tautological test." "$T/prompt-feat-tests" &&
+    grep -qFx "Change no file. Keep the report short and precise: for each finding give the file and line, the defect and its effect, with no summary of the change. Approve a change that meets its spec and improves the code, even if it is not perfect. When a finding is one case of a wider defect in the change, name the wider defect. Label each finding required or optional: a required finding must change before merge. End your final message with exactly one line: VERDICT: FINDINGS if a finding is required, VERDICT: NITS if every finding is optional, or VERDICT: CLEAN." "$T/prompt-feat-scope"
 '
 
 echo "== set fixes"
@@ -806,6 +576,33 @@ check "one set session fixes the reports with findings and runs the proof, and o
     grep -qF "Your last report is $d/000001/r1-performance-optimization.md. The fix is git diff $(sed -n 1p "$T/head-feat-scope")..HEAD. The fixer'"'"'s answer is $d/000001/fix.md." "$T/prompt-feat-performance"
 '
 
+check "a fix reads poteto-mode, tests only its changes and keeps its final message short" '
+  [ "$(sed -n 1p "$T/prompt-set-fix")" = "Read $HOME/.claude/skills/poteto-mode/SKILL.md and follow it." ] &&
+    [ "$(grep -Fxc "Run only the tests that you add or change. The full test suite runs in a later stage." "$T/prompt-set-fix")" -eq 2 ] &&
+    [ "$(grep -Fxc "Keep your final message short: one line for each finding, on what you changed or why the finding is wrong." "$T/prompt-set-fix")" -eq 2 ] &&
+    ! grep -q "poteto-mode" "$T/prompt-01-build"
+'
+check "every builder session compacts at 200k tokens" '
+  [ "$(sort -u "$T/compact.log")" = 200000 ] && ! grep "^codex " "$T/cli.log" | grep -vq "model_auto_compact_token_limit=200000"
+'
+check "fixes resume on the builder model by default" "[ \"\$(grep -c 'claude.*--model claude-opus-5-5 --effort medium.* --resume ' $T/cli.log)\" -ge 2 ]"
+
+setup; FIX_REPLY="Finding 1 is wrong: the spec allows it." RV="feat-scope/$M/1=FINDINGS" run
+check "the reason that a fixer gives for a finding it does not fix reaches the next round" '
+  [ "$rc" -eq 0 ] && grep -qFx "Finding 1 is wrong: the spec allows it." "$E/logs/set-lenses/000001/fix.md" &&
+    grep -qF "The fixer'"'"'s answer is $E/logs/set-lenses/000001/fix.md." "$T/prompt-feat-scope"
+'
+setup; RV="feat-scope/$M/1=FINDINGS" NO_FIX_COMMIT=1 run
+check "a fixer must commit its changes" "[ $rc -ne 0 ] && jq -r '.set.reason' $E/stage.json | grep -q 'fixer made no commit'"
+setup; RV="feat-scope/$M/1=FINDINGS feat-scope/$M/2=CRASH" run
+rm -f "$E/sessions/set"
+(cd "$T/proj" && "${F[@]}" retry "$S" set); retry_rc=$?
+RV="feat-scope/$M/3=FINDINGS" run
+check "a retry with no saved set session gives the new fix session the earlier rounds" '
+  [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] &&
+    grep -qF "Earlier rounds: $E/logs/set-lenses/000001/r1-code-review.md, $E/logs/set-lenses/000001/fix.md." "$T/prompt-set-fix"
+'
+
 setup; FAKE=verifyfail RV="feat-performance/$M/1=FINDINGS" run
 (cd "$T/proj" && "${F[@]}" retry "$S" set)
 (cd "$T/proj" && echo retry >retry.txt && git add retry.txt && git commit -qm "Advance main before retry")
@@ -817,7 +614,7 @@ check "a retry on a different commit gives the reviewers the earlier reports wit
 '
 
 
-for action in NOVERDICT EDIT SWITCH; do
+for action in NOVERDICT EXTRA DUPLICATE EDIT COMMIT SWITCH DETACH CRASH; do
   setup; RV="feat-performance/$M/1=$action" run
   status="$(cd "$T/proj" && "${F[@]}" status "$S")"; status_rc=$?
   check "lens $action fails the set before verification or landing" '
@@ -855,11 +652,11 @@ echo "== roles"
 setup; BUILDER=claude:builder-test:low REVIEWER=claude:reviewer-test:high DESIGN_REVIEWER=codex:design-test:medium JUDGE=codex:judge-test:high FAKE=conflict run
 check "role overrides choose the CLI, model and effort" "grep -q 'codex.*-m judge-test.*model_reasoning_effort=\"high\"' $T/cli.log && grep -q 'codex.*-m design-test.*model_reasoning_effort=\"medium\"' $T/cli.log && grep -q 'claude.*--model builder-test --effort low' $T/cli.log && grep -q 'claude.*--model reviewer-test --effort high' $T/cli.log && [ \"\$(st 01)\" = done ]"
 check "the builder resolves the merge conflict and tests only the conflicted files" "grep -q 'claude.*--model builder-test --effort low' $T/cli.log && grep -qF 'Run only the tests for the files that had conflicts.' $T/prompt-set-merge"
-check "a Claude reviewer gets skill file paths" "grep -qF '$HOME/.claude/skills/code-review/SKILL.md' $T/prompt-01-review && grep -qF 'the thermo-nuclear-code-quality-review skill' $T/prompt-feat-quality"
-setup; BUILDER=codex:builder-test:low RV="review-scope/$M/1=FINDINGS" run
+check "a Claude reviewer gets skill file paths" "grep -qF '$HOME/.claude/skills/code-review/SKILL.md' $T/prompt-feat-scope && grep -qF 'the thermo-nuclear-code-quality-review skill' $T/prompt-feat-quality"
+setup; BUILDER=codex:builder-test:low RV="feat-scope/$M/1=FINDINGS feat-scope/$M/2=FINDINGS" run
 check "a Codex builder session is resumed for a fix" '
-  [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] && id="$(cat "$E/sessions/01")" && [ "${id#codex-}" != "$id" ] &&
-    grep -q "^codex exec resume .*-m builder-test .* $id -o $E/logs/01-review-r1-fix.md -$" "$T/cli.log"
+  [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] && id="$(cat "$E/sessions/set")" && [ "${id#codex-}" != "$id" ] &&
+    grep -q "^codex exec resume .*-m builder-test .* $id -o $E/logs/set-lenses/000002/fix.md -$" "$T/cli.log"
 '
 
 echo "== fresh build repairs a failing base check"
@@ -1068,29 +865,27 @@ setup; FAIL_MERGE_CHECK=1 run
 (cd "$T/proj" && "${F[@]}" retry "$S" 01); retry_rc=$?
 run
 check "retry skips the passed build" "[ \$(jq -s '[.[] | select(.ticket == \"01\" and .stage == \"build\" and .outcome == \"passed\")] | length' $E/timeline.jsonl) = 1 ]"
-check "retry skips the passed review and lands" "[ $retry_rc -eq 0 ] && [ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/cnt-review-scope-$M)\" = 2 ]"
+check "retry after a failed merge lands" "[ $retry_rc -eq 0 ] && [ $rc -eq 0 ] && [ \"\$(st 01)\" = done ]"
 setup; FAIL_MERGE_CHECK=1 run
 (cd "$T/work/proj/feat/01" && echo extra >extra && git add extra && git commit -qm Extra)
 (cd "$T/proj" && "${F[@]}" retry "$S" 01); run
-check "a new branch commit reruns the review before landing" "[ $rc -eq 0 ] && [ \"\$(cat $T/cnt-review-scope-$M)\" = 3 ]"
+check "a new branch commit lands on retry" "[ $rc -eq 0 ] && git -C $T/proj cat-file -e main:extra"
 setup; FAKE=verifyfail run; unset FAKE
-first_review="$(cat "$T/cnt-review-scope-$M")"
 (cd "$T/proj" && "${F[@]}" retry "$S" set); retry_rc=$?
 run
-check "retry of a failed verification proves again without repeating the tickets" "[ $retry_rc -eq 0 ] && [ $rc -eq 0 ] && [ \"\$(st 01)\$(st 02)\" = donedone ] && [ \"\$(cat $T/cnt-review-scope-$M)\" = $first_review ] && [ \$(wc -l <$T/prove.log) = 2 ] && [ \$(jq -s '[.[] | select(.ticket == \"01\" and .stage == \"merge\" and .outcome == \"passed\")] | length' $E/timeline.jsonl) = 1 ]"
+check "retry of a failed verification proves again without repeating the tickets" "[ $retry_rc -eq 0 ] && [ $rc -eq 0 ] && [ \"\$(st 01)\$(st 02)\" = donedone ] && [ \$(wc -l <$T/prove.log) = 2 ] && [ \$(jq -s '[.[] | select(.ticket == \"01\" and .stage == \"merge\" and .outcome == \"passed\")] | length' $E/timeline.jsonl) = 1 ]"
 check "retry of a failed verification reuses the clean lens round on the same commit" '[ "$(wc -l <"$T/head-feat-scope")" -eq 1 ]'
-# An older factory ran a tests lens in the set, had a judge write a ruling, and stopped in round 1.
+# An older factory had a judge write a ruling and stopped in round 1.
 setup; RV="feat-scope/$M/1=NOVERDICT" run
 old_round="$E/logs/set-lenses/000001"
 printf 'FINDING old tests lens\nVERDICT: FINDINGS\n' >"$old_round/r1-principle-test-behavior-not-implementation.md"
 printf '## Fix\n\nFix the reported issue.\n\n## Not fixed\n\nVERDICT: FINDINGS\n' >"$old_round/ruling.md"
 (cd "$T/proj" && "${F[@]}" retry "$S" set); retry_rc=$?
 run
-check "a set stopped in the lens stage by an older factory resumes with four lenses in the next round" '
+check "a set stopped in the lens stage by an older factory resumes with every lens in the next round" '
   [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
     [ "$(jq -rs "map(select(.ticket == \"set\" and .stage == \"lenses\" and .outcome != \"started\") | (.round|tostring) + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "1:failed 2:clean" ] &&
-    [ "$(ls "$E/logs/set-lenses/000002" | grep -c "^r2-.*\.md$")" -eq 4 ] &&
-    [ ! -e "$E/logs/set-lenses/000002/r2-principle-test-behavior-not-implementation.md" ] && [ ! -e "$T/prompt-feat-tests" ] &&
+    [ "$(ls "$E/logs/set-lenses/000002" | grep -c "^r2-.*\.md$")" -eq 5 ] &&
     grep -qFx "Use the code-review skill to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. The spec is $S/spec.md and the tickets are in $S/issues. Earlier rounds: $old_round/r1-principle-test-behavior-not-implementation.md." "$T/prompt-feat-scope"
 '
 setup; sed_in .claude/skills/v/verify.sh 's/\[ ! -f bad \]/[ ! -f bad ] \&\& { [ -z "${MAINFAIL:-}" ] || [ -z "$landed" ]; }/'; git add -A; git commit -qm mainfail

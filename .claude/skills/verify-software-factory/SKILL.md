@@ -29,7 +29,7 @@ A real instance is a real factory run on a throwaway project. It never uses real
 
 Report the evidence folder path in your final message.
 
-For review-loop changes, run separate real instances for both loops passing after fixes, a reviewer changing HEAD or the worktree, a missing verdict, findings in round five, and multiple reviewers with findings. Capture the running stage snapshot, the round outcomes in the timeline, and the reviews supplied to the fixer. Verify the failed cases leave the ticket unlanded.
+For review-loop changes, run separate real instances for the set lens loop passing after fixes, a reviewer changing HEAD or the worktree, a missing verdict, findings in round five, and multiple reviewers with findings. Capture the running stage snapshot, the round outcomes in the timeline, and the reviews supplied to the fixer. Verify the failed cases leave the ticket unlanded.
 
 For scheduling changes, include independent ready tickets, a dependent ticket and a ticket with a different status. Hold builds open to show the two-ticket limit and capture `status` while work is running. Repeat with low available memory to show that one ticket starts and another waits until no ticket runs. Fail a blocker and rerun to show that it stays failed and its dependent stays blocked. Simulate an unrecorded exit and capture the failed snapshot. Record status exit codes and the ticket files and timeline that show the dependency order.
 

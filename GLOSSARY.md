@@ -33,7 +33,7 @@ All five lenses review the same integration commit in parallel. If a lens report
 The model role that builds, reviews, fixes, verifies the set and runs interrogate seats.
 
 **Judge**:
-The model role that resolves merge conflicts and runs the interrogate parent.
+The model role that runs the interrogate parent. A builder session resolves merge conflicts.
 
 **Integration branch**:
 The one branch, `integration/<feature>`, that collects the tickets of a run. Each ticket branch starts from it, and each finished ticket merges into it after the fast check passes. A dependent ticket starts after its blocker merges, so it contains the blocker's commits. A rerun reuses the branch.

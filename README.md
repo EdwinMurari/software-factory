@@ -49,7 +49,7 @@ Use the viewer to follow the run, or use `factory status` in the terminal. After
 factory retry .scratch/<feature> <id>|set...
 ```
 
-The builder builds each ticket with `tdd`, in its own worktree. A built ticket merges into the integration branch without a review. The builder resolves merge conflicts and runs only the tests for the conflicted files.
+The builder builds each ticket with `tdd`, in its own worktree. A built ticket merges into the integration branch without a review. The ticket's builder session resolves a conflict in its merge, and the set's builder session resolves a conflict with `main`. It runs only the tests for the conflicted files.
 
 The factory has four roles. Each role is `cli:model[:effort]`. Set the environment variable to override a default when you start the factory.
 

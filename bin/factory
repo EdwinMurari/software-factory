@@ -14,8 +14,9 @@ fi
 # and the set's builder session gets the reports with required findings and fixes them. The loop ends when a round has
 # no required finding. The first round reviews the whole change. A later round is a check: each lens with a required
 # finding checks its own findings and the fix, and looks for nothing else.
-# The set's builder session makes every fix and the proof, so a fix keeps the context of the earlier rounds. Reviewers
-# start fresh. Each ticket build and each merge conflict gets its own builder session.
+# Each ticket's builder session builds it and resolves the conflicts of its merge. The set's builder session resolves a
+# conflict with main, makes every fix and runs the proof, so it keeps the context of the earlier rounds. Reviewers
+# start fresh.
 # The reviewer runs the set lenses and the interrogate seats; the design reviewer runs the code quality lens. The judge
 # runs interrogate.
 # Each role is cli:model[:effort].
@@ -437,7 +438,7 @@ undo_merge() {
   git -C "$wt" reset -q --hard "$1" 6>&- 7>&- 8>&- && git -C "$wt" clean -fdq 6>&- 7>&- 8>&-
 }
 
-# merge_in ID STAGE SOURCE: merge SOURCE into the integration branch. The builder resolves a conflict.
+# merge_in ID STAGE SOURCE: merge SOURCE into the integration branch. The builder session of ID resolves a conflict.
 # The fast check must pass on the result, or the branch goes back to where it was. ID is the ticket or set that fails.
 merge_in() {
   local id=$1 stage=$2 src=$3 wt="$WORK/set" logp="$EVIDENCE/logs/$1-$2" before
@@ -447,7 +448,7 @@ merge_in() {
       if [ -z "$(git -C "$wt" diff --name-only --diff-filter=U)" ]; then
         undo_merge "$before"; fail "$id" "$stage" "cannot merge $src" "$logp-git.log"; return 1
       fi
-      agent "$BUILDER" "$wt" "$logp" <<PROMPT || { undo_merge "$before"; fail "$id" "$stage" "builder exited non-zero" "$logp.log"; return 1; }
+      agent "$BUILDER" "$wt" "$logp" "$EVIDENCE/sessions/$id" <<PROMPT || { undo_merge "$before"; fail "$id" "$stage" "builder exited non-zero" "$logp.log"; return 1; }
 Resolve the merge conflicts of $src into $INTEGRATION, preserving both sides' behaviour. The spec is $SET/spec.md and the tickets are in $SET/issues.
 Work in this worktree on branch $INTEGRATION. Commit the merge and make $VERIFY check pass.
 Run only the tests for the files that had conflicts. The full test suite runs in a later stage.

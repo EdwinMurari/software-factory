@@ -365,7 +365,10 @@ check "the verification runs one time, on the integration branch, before any tic
 setup; sed_in .scratch/feat/issues/02-u.md 's/Blocked by:\*\* 01/Blocked by:** None/'
 echo base >shared.txt; git add -A; git commit -qm base
 FAKE=pairconflict run
-check "the judge resolves a conflict between two tickets" "[ $rc -eq 0 ] && [ \"\$(st 01)\$(st 02)\" = donedone ] && ls $E/logs/0[12]-merge.log >/dev/null 2>&1 && grep -q 'claude.*--model claude-opus-5-5 --effort medium' $T/cli.log"
+check "the builder session of the second ticket resolves its conflict with the first" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] && t="$(basename "$(ls "$E"/logs/0[12]-merge.log)" -merge.log)" &&
+    grep -qx -- "--resume $(cat "$E/sessions/$t") set" "$T/sessions.log"
+'
 
 setup; sed_in .scratch/feat/issues/02-u.md 's/Blocked by:\*\* 01/Blocked by:** None/'
 sed_in .claude/skills/v/verify.sh 's/\[ ! -f bad \]/[ ! -f bad ] \&\& ! { [ -f half-a ] \&\& [ -f half-b ]; }/'
@@ -652,6 +655,9 @@ echo "== roles"
 setup; BUILDER=claude:builder-test:low REVIEWER=claude:reviewer-test:high DESIGN_REVIEWER=codex:design-test:medium JUDGE=codex:judge-test:high FAKE=conflict run
 check "role overrides choose the CLI, model and effort" "grep -q 'codex.*-m judge-test.*model_reasoning_effort=\"high\"' $T/cli.log && grep -q 'codex.*-m design-test.*model_reasoning_effort=\"medium\"' $T/cli.log && grep -q 'claude.*--model builder-test --effort low' $T/cli.log && grep -q 'claude.*--model reviewer-test --effort high' $T/cli.log && [ \"\$(st 01)\" = done ]"
 check "the builder resolves the merge conflict and tests only the conflicted files" "grep -q 'claude.*--model builder-test --effort low' $T/cli.log && grep -qF 'Run only the tests for the files that had conflicts.' $T/prompt-set-merge"
+check "the set session starts at a conflict with main and runs the proof" '
+  id="$(cat "$E/sessions/set")" && [ "$(grep " set$" "$T/sessions.log")" = "$(printf -- "--session-id %s set\n--resume %s set" "$id" "$id")" ]
+'
 check "a Claude reviewer gets skill file paths" "grep -qF '$HOME/.claude/skills/code-review/SKILL.md' $T/prompt-feat-scope && grep -qF 'the thermo-nuclear-code-quality-review skill' $T/prompt-feat-quality"
 setup; BUILDER=codex:builder-test:low RV="feat-scope/$M/1=FINDINGS feat-scope/$M/2=FINDINGS" run
 check "a Codex builder session is resumed for a fix" '

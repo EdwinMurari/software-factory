@@ -1,5 +1,7 @@
 // Draws the Excalidraw-style SVG diagrams for the README with rough.js.
-// Run: see the Diagrams section of README.md.
+// Run from the repo root:
+//   npm i --prefix "$TMPDIR/rough" roughjs@4.6.6
+//   NODE_PATH="$TMPDIR/rough/node_modules" node docs/diagrams/draw.js docs/diagrams
 const fs = require('fs');
 const rough = require('roughjs/bundled/rough.cjs.js');
 const out = process.argv[2];

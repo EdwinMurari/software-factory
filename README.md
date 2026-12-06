@@ -139,12 +139,3 @@ Each role is `cli:model[:effort]`. To change a role, set its environment variabl
 | `JUDGE` | The interrogate parent (needs `interrogate` and `arena`) | `claude:claude-opus-5-5:medium` |
 
 Reviews use high effort. A missed finding costs one more round. A Claude role reads its skills from `~/.claude/skills/<skill>/SKILL.md`.
-
-## Diagrams
-
-The diagrams are generated SVG files. To change one, edit [`docs/diagrams/draw.js`](docs/diagrams/draw.js), then run:
-
-```sh
-npm i --prefix "$TMPDIR/rough" roughjs@4.6.6
-NODE_PATH="$TMPDIR/rough/node_modules" node docs/diagrams/draw.js docs/diagrams
-```

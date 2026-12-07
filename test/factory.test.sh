@@ -33,7 +33,7 @@ while [ $# -gt 0 ]; do
     -C) dir=$2; shift ;;
     -o) out=$2; shift ;;
     -m|--model) model=$2; shift ;;
-    --session-id|--resume) printf '%s %s %s\n' "$1" "$2" "${PWD##*/}" >>"$FAKE_STATE/sessions.log"; shift ;;
+    --session-id|--resume) printf '%s %s %s\n' "$1" "$2" "${PWD##*/}" >>"$FAKE_STATE/sessions.log"; sid=$2; shift ;;
   esac
   shift
 done
@@ -58,6 +58,22 @@ if [ "${REQUIRE_SCOPE:-}" = 1 ]; then
   [ "${SCOPED_PID:-}" = "$BASHPID" ] || { echo "$cli started without its own scope" >&2; exit 1; }
 fi
 p="$(cat)"
+# FAKE_LIMIT=N: the first N Claude calls in worktree 01 stop on the usage limit, which resets LIMIT_IN (default 1) s later.
+# The prompt that resumes the session after the reset continues the prompt that stopped.
+if [ "$cli" = claude ] && [ -n "${FAKE_LIMIT:-}" ] && [ "${PWD##*/}" = 01 ]; then
+  if [ "$p" = "The usage limit has reset. Continue the task from where you stopped." ]; then
+    p="$(cat "$FAKE_STATE/limit-prompt")"; echo continued >>"$FAKE_STATE/limit.log"
+  fi
+  n=$(( $(cat "$FAKE_STATE/limit-count" 2>/dev/null || echo 0) + 1 ))
+  if [ "$n" -le "$FAKE_LIMIT" ]; then
+    echo "$n" >"$FAKE_STATE/limit-count"; printf '%s\n' "$p" >"$FAKE_STATE/limit-prompt"; echo limited >>"$FAKE_STATE/limit.log"
+    jq -nc --arg s "${sid:-}" '{type: "system", subtype: "init", session_id: $s}'
+    jq -nc --argjson t "$(( $(date +%s) + ${LIMIT_IN:-1} ))" \
+      '{type: "rate_limit_event", rate_limit_info: {status: "rejected", resetsAt: $t, rateLimitType: "five_hour"}}'
+    jq -nc '{type: "result", is_error: true, result: "You have hit your limit"}'
+    exit 1
+  fi
+fi
 if [ "${FAKE_SEAT:-}" = 1 ]; then
   [ "$p" = "Review this seat" ] && [ "$(git -C "$dir" rev-parse --show-toplevel)" = "$dir" ] || exit 1
   if [ "$cli" = codex ]; then printf 'seat report\n' >"$out"; else printf 'seat report\n'; fi
@@ -297,7 +313,7 @@ chmod +x "$T/bin/"*
 
 # setup [no-env|no-skill]: a main checkout with a ticket set and a fake verify skill.
 setup() {
-  rm -rf "$T/proj" "$T/work" "$T/cli.log" "$T/sessions.log" "$T/compact.log" "$T"/prompt-* "$T"/cnt-* "$T"/snap-* "$T"/seen-* "$T"/head-* "$T"/lens-started-* "$T/lens-release" "$T"/ticket-lens-started-* "$T/ticket-lens-release" "$T"/timeline-at-fix-* "$T/prove.log" "$T/status-at-prove" "$T/raced" "$T/full-test.log" "$T/interrogate.log" "$T/proof-seats" "$T/proof-fixed" "$T/retro.log" "$T/correct.log" "$HOME/.codex"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
+  rm -rf "$T/proj" "$T/work" "$T/cli.log" "$T/sessions.log" "$T/compact.log" "$T"/prompt-* "$T"/cnt-* "$T"/snap-* "$T"/seen-* "$T"/head-* "$T"/lens-started-* "$T/lens-release" "$T"/ticket-lens-started-* "$T/ticket-lens-release" "$T"/timeline-at-fix-* "$T/prove.log" "$T/status-at-prove" "$T/raced" "$T/full-test.log" "$T/interrogate.log" "$T/proof-seats" "$T/proof-fixed" "$T/retro.log" "$T/correct.log" "$T/limit.log" "$T/limit-count" "$T/limit-prompt" "$HOME/.codex"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
   git init -q -b main; git config user.email t@t; git config user.name t
   mkdir -p .scratch/feat/issues .claude/skills/v
   echo spec >.scratch/feat/spec.md
@@ -471,6 +487,28 @@ check "failed ticket does not restart on a later run" "[ \"\$(st 01)\" = ready-f
 setup; mkdir -p "$E"; echo '*' >"$E/.gitignore"; printf '{"01":{"state":"running","stage":"build","round":0}}\n' >"$E/stage.json"
 run
 check "an unrecorded earlier exit fails without restarting" "[ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ] && [ \"\$(st 02)\" = ready-for-agent ]"
+
+echo "== Claude usage limit"
+setup; LIMIT_MARGIN_SECS=0 FAKE_LIMIT=1 run
+check "a builder that hits the usage limit resumes its session after the reset and the set lands" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] && [ "$(tr "\n" " " <"$T/limit.log")" = "limited continued " ] &&
+    id="$(cat "$E/sessions/01")" && [ "$(grep " 01$" "$T/sessions.log" | head -n 2)" = "$(printf -- "--session-id %s 01\n--resume %s 01" "$id" "$id")" ]
+'
+check "the build log keeps both attempts and the run log names the reset time" '
+  [ "$(grep -c "\"subtype\":\"init\"" "$E/logs/01-build.log")" = 1 ] && grep -q rate_limit_event "$E/logs/01-build.log" &&
+    [ "$(cat "$E/logs/01-build.md")" = ok ] && grep -q "hit the Claude usage limit; it resumes after .* AEST" "$T/run.log"
+'
+setup; LIMIT_MARGIN_SECS=0 LIMIT_MAX_WAITS=2 FAKE_LIMIT=9 run
+check "a limit that does not reset fails the ticket after the last wait" '
+  [ "$rc" -ne 0 ] && [ "$(grep -c limited "$T/limit.log")" = 3 ] && [ "$(jq -r ".\"01\" | .state + \" \" + .stage" "$E/stage.json")" = "failed build" ]
+'
+setup; mkdir -p "$E"; echo '*' >"$E/.gitignore"; echo "$(( $(date +%s) + 3 ))" >"$E/limited"
+(cd "$T/proj" && LIMIT_MARGIN_SECS=0 MEM_POLL_SECS=1 "${F[@]}" run "$S") >"$T/run.log" 2>&1 & runner=$!
+sleep 1
+(cd "$T/proj" && LIMIT_MARGIN_SECS=0 "${F[@]}" status "$S") >"$T/status.log" 2>&1
+check "no job starts while the usage limit lasts, and status shows the wait" "[ ! -e $E/logs/01-build.log ] && grep -q 'waiting for the Claude usage limit to reset at .* AEST' $T/status.log"
+wait "$runner"; rc=$?
+check "the run starts the work after the reset" "[ $rc -eq 0 ] && [ \"\$(st 01)\$(st 02)\" = donedone ]"
 
 echo "== interrupted ticket cleanup"
 setup; rm -f "$T/nested-pid" "$T/nested-release" "$T/nested-escaped"

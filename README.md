@@ -72,6 +72,8 @@ Follow the run in the viewer or with `factory status`. After you fix a failure, 
 factory retry .scratch/<feature> <id>|set...
 ```
 
+**Claude usage limit:** a Claude agent that stops on the usage limit does not fail. The factory reads the reset time from the agent's `rate_limit_event`, waits until 2 minutes after it, and resumes the same session. While it waits, no new job or Claude agent starts, so a parallel job does not hit the same limit. `factory status` shows the reset time. After 3 waits in one agent call, the stage fails. Set `LIMIT_MARGIN_SECS` and `LIMIT_MAX_WAITS` to change the margin and the cap. A Codex agent is not covered: its limit fails the stage.
+
 ## How a run works
 
 ### Stage 1: build the tickets

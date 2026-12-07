@@ -194,18 +194,68 @@ codex_sessions() {
   if [ "${#found[@]}" -gt 0 ]; then printf '%s\n' "${found[@]}"; fi | atomic "$out"
 }
 
+# ---- Claude usage limit ----
+# A Claude agent that stops on the usage limit waits for the reset and resumes its session. $EVIDENCE/limited holds
+# the latest reset time (Unix seconds). Until that time plus the margin, no Claude agent and no new job starts, so a
+# parallel job does not hit the same limit.
+LIMIT_MARGIN_SECS="${LIMIT_MARGIN_SECS:-120}"
+LIMIT_MAX_WAITS="${LIMIT_MAX_WAITS:-3}"   # per agent call, so a limit that does not reset cannot loop forever
+LIMIT_RESUME="The usage limit has reset. Continue the task from where you stopped."
+aest() { TZ=Australia/Brisbane date -d "@$1" '+%a %H:%M AEST' 2>/dev/null || TZ=Australia/Brisbane date -r "$1" '+%a %H:%M AEST'; }
+# limit_reset LOG FROM: the reset time, when the attempt that starts at line FROM of LOG stopped on the usage limit.
+# The last rate_limit_event of the attempt is rejected, and the attempt has no successful result.
+limit_reset() {
+  tail -n +"$2" "$1" | jq -Rrn '[inputs | fromjson? | objects] as $e
+    | ($e | map(select(.type == "rate_limit_event")) | last | .rate_limit_info // {}) as $i
+    | ($e | map(select(.type == "result")) | last) as $r
+    | if $i.status == "rejected" and ($r == null or $r.is_error == true)
+      then ($i.resetsAt // ([$i.unifiedWindows[]? | select(.status == "rejected") | .resetsAt] | max)) | numbers
+      else empty end' 2>/dev/null
+}
+# limit_note TIME: record a reset time, unless a later one is recorded.
+limit_note() {
+  ( flock 9 && { local cur; cur="$(cat "$EVIDENCE/limited" 2>/dev/null)" || cur=0
+    [[ $cur =~ ^[0-9]+$ ]] || cur=0
+    [ "$1" -le "$cur" ] || printf '%s\n' "$1" | atomic "$EVIDENCE/limited"; } ) 9>"$EVIDENCE/evidence.lock"
+}
+# limit_until: the recorded reset time while the wait for it lasts, or a non-zero exit.
+limit_until() {
+  local t; t="$(cat "$EVIDENCE/limited" 2>/dev/null)" || return 1
+  [[ $t =~ ^[0-9]+$ ]] && [ "$(date +%s)" -lt "$((t + LIMIT_MARGIN_SECS))" ] && echo "$t"
+}
+limit_wait() {
+  local t; t="$(limit_until)" || return 0
+  sleep "$((t + LIMIT_MARGIN_SECS - $(date +%s)))" || true
+}
+
 # agent ROLE DIR LOG [SESSION] <<<PROMPT: save the final message in LOG.md and full output in LOG.log. With SESSION,
 # the agent resumes the session whose id is in that file, or starts a session and saves its id there. A Codex agent
-# also gets LOG.sessions (see codex_sessions).
+# also gets LOG.sessions (see codex_sessions). A Claude agent waits out the usage limit (see limit_reset).
 agent() {
   local rc=0 argv=() session="" i
   agent_command "$1" argv || { echo "unknown agent CLI in role $1" >"$3.log"; return 1; }
   [ -z "${4:-}" ] || session="$(cat "$4" 2>/dev/null)" || session=""
   case "${1%%:*}" in
     claude)
+      local base=("${argv[@]}") input from reset sid waits=0
+      input="$(cat)"
       if [ -n "$session" ]; then argv+=(--resume "$session")
       elif [ -n "${4:-}" ]; then session="$(uuidgen | tr '[:upper:]' '[:lower:]')" && argv+=(--session-id "$session"); fi
-      (cd "$2" && "${argv[@]}" >"$3.log" 2>&1 6>&- 7>&- 8>&-) || rc=$?
+      # Each attempt appends to LOG, so the log keeps the whole session for retro.
+      : >"$3.log"
+      while :; do
+        limit_wait
+        from=$(( $(wc -l <"$3.log") + 1 ))
+        rc=0; (cd "$2" && "${argv[@]}" <<<"$input" >>"$3.log" 2>&1 6>&- 7>&- 8>&-) || rc=$?
+        reset="$(limit_reset "$3.log" "$from")"
+        [ -n "$reset" ] && [ "$waits" -lt "$LIMIT_MAX_WAITS" ] || break
+        waits=$((waits + 1))
+        limit_note "$reset" || break
+        log "an agent hit the Claude usage limit; it resumes after $(aest "$reset") (log: $3.log)"
+        # Resume the session that stopped. Without one, the attempt starts again with the same prompt.
+        sid="$(tail -n +"$from" "$3.log" | jq -Rrn '[inputs | fromjson? | objects | .session_id // empty] | last // empty' 2>/dev/null)"
+        if [ -n "$sid" ]; then session=$sid; argv=("${base[@]}" --resume "$sid"); input=$LIMIT_RESUME; fi
+      done
       # A background task that reports late resumes the agent, so only the last result is its final message.
       jq -Rrn '[inputs | fromjson? | select(.type == "result") | .result // empty] | last // empty' "$3.log" >"$3.md" 2>/dev/null || true ;;
     codex)
@@ -1168,7 +1218,12 @@ cmd_run() {
   local id pid rc waiting started=0 integrated=0 set_started=0
   while :; do
     waiting=0
-    if [ ! -f "$EVIDENCE/halt" ] && [ "$set_started" -eq 0 ]; then
+    # While the Claude usage limit lasts, no new job starts. A run with ready work waits for the reset.
+    if limit_until >/dev/null; then
+      if [ ! -f "$EVIDENCE/halt" ] && [ "$set_started" -eq 0 ] && { [ -n "$(next_ready)" ] || { [ "${#JOBS[@]}" -eq 0 ] && set_ready; }; }; then
+        waiting=1
+      fi
+    elif [ ! -f "$EVIDENCE/halt" ] && [ "$set_started" -eq 0 ]; then
       while [ "${#JOBS[@]}" -lt 2 ]; do
         id="$(next_ready)" || exit 1
         [ -n "$id" ] || break
@@ -1182,7 +1237,7 @@ cmd_run() {
         start_job set; started=1; set_started=1
       fi
     fi
-    [ "${#JOBS[@]}" -gt 0 ] || break
+    [ "${#JOBS[@]}" -gt 0 ] || [ "$waiting" -eq 1 ] || break
     if [ "$waiting" -eq 1 ] && [ -z "$TICK" ]; then sleep "$MEM_POLL_SECS" & TICK=$!; fi
     rc=0; wait -n -p pid || rc=$?
     if [ "$pid" = "$TICK" ]; then TICK=""
@@ -1222,6 +1277,8 @@ cmd_status() {
   fi
   if [ -f "$EVIDENCE/halt" ]; then halted=", halted after a landing failed"; failed=1; fi
   echo "ticket set $FEATURE: run $runstate$halted"
+  local reset
+  if [ "$alive" -eq 1 ] && reset="$(limit_until)"; then echo "waiting for the Claude usage limit to reset at $(aest "$reset")"; fi
   for c in $(ids); do
     total=$((total + 1))
     is_done "$c" && continue

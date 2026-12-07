@@ -37,7 +37,22 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-[ "$cli" != codex ] || echo "session id: codex-$RANDOM$RANDOM"
+# A fake Codex session writes its rollout as the real CLI does. CODEX_CHILD=1 adds a subagent and its own subagent.
+if [ "$cli" = codex ]; then
+  sid="codex-$RANDOM$RANDOM"; echo "session id: $sid"
+  rdir="$HOME/.codex/sessions/2026/12/07"; mkdir -p "$rdir"
+  jq -nc --arg id "$sid" '{type: "session_meta", payload: {id: $id, source: "exec"}}' >"$rdir/rollout-2026-12-07T00-00-00-$sid.jsonl"
+  if [ "${CODEX_CHILD:-}" = 1 ]; then
+    parent=$sid
+    for depth in 1 2; do
+      child="$parent-child"
+      jq -nc --arg id "$child" --arg p "$parent" --argjson d "$depth" \
+        '{type: "session_meta", payload: {id: $id, source: {subagent: {thread_spawn: {parent_thread_id: $p, depth: $d}}}}}' \
+        >"$rdir/rollout-2026-12-07T00-00-01-$child.jsonl"
+      parent=$child
+    done
+  fi
+fi
 [ "$cli" != claude ] || echo "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-unset}" >>"$FAKE_STATE/compact.log"
 if [ "${REQUIRE_SCOPE:-}" = 1 ]; then
   [ "${SCOPED_PID:-}" = "$BASHPID" ] || { echo "$cli started without its own scope" >&2; exit 1; }
@@ -51,6 +66,8 @@ if [ "${FAKE_SEAT:-}" = 1 ]; then
 fi
 cd "$dir" || exit 1
 case "$p" in
+  "Read "*"/retro/SKILL.md and follow it."*) kind=retro ;;
+  "Read "*"/correct/SKILL.md and follow it."*) kind=correct ;;
   "Read "*"/interrogate/SKILL.md and follow it."*) kind=interrogate ;;
   *"VERDICT:"*) kind=lens ;;
   *"Fix every "*"finding"*) kind=fix ;;
@@ -62,7 +79,9 @@ esac
 [ "$kind" = lens ] || printf '%s\n' "$p" >>"$FAKE_STATE/prompt-${PWD##*/}-$kind"
 result="$(run_fake() {
   if [ "$kind" = interrogate ]; then
-    proof_dir="$(sed -n "s/^Put each seat's worktree, prompt and report under \(.*\)\. Write the output to .*$/\1/p" <<<"$p")"
+    proof_dir="$(sed -n "s/^Put each seat's worktree under \(.*\), and its prompt, log and report under .*\. Write the output to .*$/\1/p" <<<"$p")"
+    seat_logs="$(sed -n "s/^Put each seat's worktree under .*, and its prompt, log and report under \(.*\)\. Write the output to .*$/\1/p" <<<"$p")"
+    [ -d "$seat_logs" ] || exit 1
     report="$(sed -n 's/^.*Write the output to \(.*\)\.$/\1/p' <<<"$p")"
     [ -n "$proof_dir" ] && [ -n "$report" ] || exit 1
     case "$proof_dir" in "$WORK_ROOT"/*/seats/??????) ;; *) exit 1 ;; esac
@@ -71,16 +90,17 @@ result="$(run_fake() {
     for name in "seat one" "seat two"; do
       worktree="$proof_dir/$name"
       git worktree add --quiet --detach "$worktree" HEAD || exit 1
-      printf 'Review this seat\n' >"$worktree.prompt"
+      printf 'Review this seat\n' >"$seat_logs/$name.prompt"
       printf -v quoted_worktree '%q' "$worktree"
-      printf -v quoted_report '%q' "$worktree.report"
-      printf -v quoted_prompt '%q' "$worktree.prompt"
+      printf -v quoted_report '%q' "$seat_logs/$name.report"
+      printf -v quoted_log '%q' "$seat_logs/$name.log"
+      printf -v quoted_prompt '%q' "$seat_logs/$name.prompt"
       command_line="${seat//<seat worktree>/$quoted_worktree}"
       command_line="${command_line//<seat report>/$quoted_report}"
-      command_line="${command_line//<seat log>/$quoted_report}"
+      command_line="${command_line//<seat log>/$quoted_log}"
       command_line="${command_line//<seat prompt>/$quoted_prompt}"
       (cd "$worktree" && FAKE_SEAT=1 bash -c "$command_line") || exit 1
-      grep -qx 'seat report' "$worktree.report" || exit 1
+      grep -qx 'seat report' "$seat_logs/$name.report" 2>/dev/null || grep -qx 'seat report' "$seat_logs/$name.log" || exit 1
     done
     if [ "${INTERROGATE:-}" = fail ] || { [ "${INTERROGATE:-}" = findings ] && [ ! -e "$FAKE_STATE/proof-fixed" ]; }; then
       printf '%s\n' "$proof_dir" >>"$FAKE_STATE/proof-seats"
@@ -93,6 +113,39 @@ result="$(run_fake() {
     [ "${INTERROGATE:-}" != missing ] || { printf 'VERDICT: CLEAN\n'; return; }
     printf '## Findings\n\nNo verified findings.\n\n## Dropped\n\nThe second seat could not reproduce the issue.\n' >"$report" || exit 1
     printf 'VERDICT: CLEAN\n'
+    return
+  fi
+  # RETRO picks the issues that the fake retro writes: none (default), two, duplicate, edit, missing or crash.
+  if [ "$kind" = retro ]; then
+    echo retro >>"$FAKE_STATE/retro.log"
+    out="$(sed -n 's/^.*Write the issues that you present to \(.*\) as JSON: .*$/\1/p' <<<"$p")"
+    [ -n "$out" ] || exit 1
+    two='{"issues": [{"id": "R1", "category": "Automated checks", "summary": "Tests sleep to wait for the server"}, {"id": "R2", "category": "Global AGENTS.md", "summary": "The global AGENTS.md repeats a skill rule"}]}'
+    case "${RETRO:-none}" in
+      none) echo '{"issues": []}' >"$out" ;;
+      two) printf '%s\n' "$two" >"$out" ;;
+      duplicate) jq '.issues[1].id = "R1"' <<<"$two" >"$out" ;;
+      edit) echo x >stray; echo '{"issues": []}' >"$out" ;;
+      missing) ;;
+      crash) exit 1 ;;
+    esac
+    return
+  fi
+  # CORRECT picks what the fake correct does with issues R1 and R2: fix (default), none, badcommit, missing or crash.
+  if [ "$kind" = correct ]; then
+    echo correct >>"$FAKE_STATE/correct.log"
+    out="$(sed -n 's/^Write the outcome of each issue to \(.*\) as JSON: .*$/\1/p' <<<"$p")"
+    [ -n "$out" ] || exit 1
+    if [ "${CORRECT:-fix}" = none ]; then
+      jq -n '{fixes: [], not_applied: [{issues: ["R1", "R2"], reason: "Needs a design change"}]}' >"$out"; return
+    fi
+    echo rule >lint-rule.txt && git add lint-rule.txt && git commit -qm 'Ban sleep in tests' || exit 1
+    commit="$(git rev-parse HEAD)"
+    [ "${CORRECT:-fix}" != badcommit ] || commit="$(git rev-parse HEAD~1)"
+    [ "${CORRECT:-fix}" != crash ] || exit 1
+    jq -n --arg c "$commit" '{fixes: [{issues: ["R1"], level: "lint", summary: "Lint rule bans sleep in tests", commit: $c}],
+      not_applied: [{issues: ["R2"], reason: "In the global AGENTS.md, outside this repo"}]}' >"$out"
+    [ "${CORRECT:-fix}" != missing ] || { jq '.not_applied = []' "$out" >"$out.tmp" && mv "$out.tmp" "$out"; }
     return
   fi
   if [ "$kind" = lens ]; then
@@ -181,6 +234,7 @@ result="$(run_fake() {
       [ -f "$FAKE_STATE/verified-feat" ] && [ -f "$FAKE_STATE/verified-other" ] || exit 1
     fi
     [ "${FAKE:-}" != verifyfail ] || exit 1
+    [ -z "${PROOF_FAIL_AFTER_CORRECT:-}" ] || [ ! -f lint-rule.txt ] || exit 1
     verify="$(sed -n 's/^.* Run \(.*\) test one time, in full\..*$/\1/p' <<<"$p")"
     "$verify" test || exit 1
     if [ "${VERIFY_FIX:-}" = detached ]; then
@@ -243,7 +297,7 @@ chmod +x "$T/bin/"*
 
 # setup [no-env|no-skill]: a main checkout with a ticket set and a fake verify skill.
 setup() {
-  rm -rf "$T/proj" "$T/work" "$T/cli.log" "$T/sessions.log" "$T/compact.log" "$T"/prompt-* "$T"/cnt-* "$T"/snap-* "$T"/seen-* "$T"/head-* "$T"/lens-started-* "$T/lens-release" "$T"/ticket-lens-started-* "$T/ticket-lens-release" "$T"/timeline-at-fix-* "$T/prove.log" "$T/status-at-prove" "$T/raced" "$T/full-test.log" "$T/interrogate.log" "$T/proof-seats" "$T/proof-fixed"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
+  rm -rf "$T/proj" "$T/work" "$T/cli.log" "$T/sessions.log" "$T/compact.log" "$T"/prompt-* "$T"/cnt-* "$T"/snap-* "$T"/seen-* "$T"/head-* "$T"/lens-started-* "$T/lens-release" "$T"/ticket-lens-started-* "$T/ticket-lens-release" "$T"/timeline-at-fix-* "$T/prove.log" "$T/status-at-prove" "$T/raced" "$T/full-test.log" "$T/interrogate.log" "$T/proof-seats" "$T/proof-fixed" "$T/retro.log" "$T/correct.log" "$HOME/.codex"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
   git init -q -b main; git config user.email t@t; git config user.name t
   mkdir -p .scratch/feat/issues .claude/skills/v
   echo spec >.scratch/feat/spec.md
@@ -262,7 +316,7 @@ export FAKE_EVID="$T/proj/.scratch/feat/factory"
 export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T" FAKE_STATE="$T" FAKE_MAIN="$T/proj" HEARTBEAT_SECS=1
 export HOME="$T/home"
 unset CODEX_HOME BUILDER FIXER REVIEWER DESIGN_REVIEWER JUDGE IMPLEMENTER REVIEWERS MERGER MEMINFO MEM_MIN_KIB MEM_POLL_SECS MEM_ACK_FILE
-for skill in code-review thermo-nuclear-review thermo-nuclear-code-quality-review performance-optimization principle-test-behavior-not-implementation interrogate arena poteto-mode; do
+for skill in code-review thermo-nuclear-review thermo-nuclear-code-quality-review performance-optimization principle-test-behavior-not-implementation interrogate arena poteto-mode retro correct writing-for-agents; do
   for skilldir in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
     mkdir -p "$skilldir/$skill"
     printf '# fake skill\n' >"$skilldir/$skill/SKILL.md"
@@ -299,7 +353,7 @@ echo base >shared.txt; git add -A; git commit -qm config
 REQUIRE_SCOPE=1 FAKE=conflict RV='feat-performance/gpt-6.2-sol/1=FINDINGS' run
 check "the capped run lands after scoped worker, judge and seat launches" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
-  [ "$(sort -u "$T/scoped-agents")" = "$(printf "%s\n" build fix interrogate lens merge proof seat)" ] &&
+  [ "$(sort -u "$T/scoped-agents")" = "$(printf "%s\n" build fix interrogate lens merge proof retro seat)" ] &&
   [ "$(grep -cx seat "$T/scoped-agents")" -eq 2 ]
 '
 setup; run
@@ -755,7 +809,7 @@ check "the proof worker tests before the judge receives the two-worker foregroun
   grep -qFx "Prove the ticket set on a real instance with the verify skill at .claude/skills/v/SKILL.md, run from this worktree. Run .claude/skills/v/verify.sh test one time, in full. If anything fails, fix it, then prove it again. The spec is $S/spec.md and the tickets are in $S/issues. Do not deploy, release or push." "$T/prompt-set-proof" &&
   grep -qFx "Read $HOME/.claude/skills/interrogate/SKILL.md and follow it. It uses $HOME/.claude/skills/arena/SKILL.md." "$T/prompt-set-interrogate" &&
   grep -qFx "Scope: git diff main...HEAD. Intent: the spec $S/spec.md and the tickets in $S/issues. Ask no question." "$T/prompt-set-interrogate" &&
-  [ "$(sed -n 3p "$T/prompt-set-interrogate")" = "Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them. The command for one seat is: codex exec --dangerously-bypass-approvals-and-sandbox -m gpt-6.2-sol -c model_auto_compact_token_limit=200000 -c model_reasoning_effort=\\\"high\\\" -C <seat worktree> -o <seat report> - < <seat prompt>" ] &&
+  [ "$(sed -n 3p "$T/prompt-set-interrogate")" = "Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them. The command for one seat is: codex exec --dangerously-bypass-approvals-and-sandbox -m gpt-6.2-sol -c model_auto_compact_token_limit=200000 -c model_reasoning_effort=\\\"high\\\" -C <seat worktree> -o <seat report> - < <seat prompt> > <seat log> 2>&1" ] &&
   grep -qFx "VERDICT: CLEAN means that you keep no finding." "$T/prompt-set-interrogate" &&
   grep -q "^claude .*--model claude-opus-5-5 --effort medium" "$T/cli.log" &&
   [ "$(wc -l <"$T/prompt-set-interrogate")" -eq 6 ] &&
@@ -847,6 +901,113 @@ for skill in interrogate arena; do
   run
   mv "$skill_file.disabled" "$skill_file"
   check "preflight rejects a missing $skill skill on the judge host" '
+    [ "$rc" -ne 0 ] && grep -q "missing $skill skill .*claude" "$T/run.log" && [ ! -e "$T/cli.log" ]
+  '
+done
+
+echo "== every session stays findable"
+setup; FAKE=crash run; unset FAKE
+(cd "$T/proj" && "${F[@]}" retry "$S" 01); run
+check "a retried build keeps the log of the first attempt" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] && [ -f "$E/logs/01-build.log" ] && [ -f "$E/logs/01-build-2.log" ] &&
+  [ "$(cat "$E/logs/01-build-2.md")" = ok ]
+'
+setup; CODEX_CHILD=1 INTERROGATE=findings run
+lens_log="$E/logs/set-lenses/000001/r1-code-review"
+lens_id="$(sed -n "s/^session id: //p" "$lens_log.log")"
+check "a Codex agent gets a .sessions file with its rollout and its subagents, and no other session" '
+  [ "$rc" -eq 0 ] && [ -n "$lens_id" ] && [ "$(wc -l <"$lens_log.sessions")" -eq 3 ] &&
+  [ "$(xargs -I{} head -n 1 {} <"$lens_log.sessions" | jq -r .payload.id | sort | tr "\n" " ")" = "$lens_id $lens_id-child $lens_id-child-child " ] &&
+  [ ! -e "$E/logs/01-build.sessions" ]
+'
+seats_dir="$E/logs/set-proof/000001/seats"
+check "each interrogate seat keeps its prompt, log, report and sessions after the proof removes its worktree" '
+  (for name in "seat one" "seat two"; do
+    [ -f "$seats_dir/$name.prompt" ] && [ -f "$seats_dir/$name.log" ] && grep -qx "seat report" "$seats_dir/$name.report" &&
+      [ "$(wc -l <"$seats_dir/$name.sessions")" -eq 3 ] || exit 1
+  done) &&
+  [ ! -e "$T/work/proj/feat/seats" ] && [ -f "$E/logs/set-proof/000002/seats/seat one.log" ]
+'
+check "a second proof keeps the verify log of the first" '[ -f "$E/logs/set-proof.log" ] && [ -f "$E/logs/set-proof-2.log" ]'
+
+echo "== retro and correct"
+setup; run
+check "retro with no issues skips correct and writes an empty report" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] && [ "$(wc -l <"$T/retro.log")" -eq 1 ] && [ ! -e "$T/correct.log" ] &&
+  [ "$(jq -c . "$E/improvements.json")" = "{\"issues\":[],\"fixes\":[],\"not_applied\":[]}" ] &&
+  [ "$(jq -rs "map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "lenses:clean proof:passed retro:passed correct:skipped land:passed" ]
+'
+check "the retro prompt names the skill, every session of the set and the output file" '
+  [ "$(sed -n 1p "$T/prompt-set-retro")" = "Read $HOME/.claude/skills/retro/SKILL.md and follow it. The session to review is this factory run of the ticket set $S, with every earlier run of it. Its sessions are the agent logs under $E/logs: each .log file is a full transcript, and each .sessions file lists Codex rollout files of more sessions. The rest of $E is evidence too: timeline.jsonl, the lens reports, the fix replies and the interrogate reports. The spec is $S/spec.md and the tickets are in $S/issues. Ask no question." ] &&
+  grep -qF "Write the issues that you present to $E/logs/set-retro/issues.json as JSON:" "$T/prompt-set-retro"
+'
+
+setup; RETRO=two CORRECT=fix run
+fix_commit="$(git -C "$T/proj" log --format=%H --grep="^Ban sleep in tests$" main)"
+passed="$(sed -n 1p "$T/head-feat-scope")"
+check "correct fixes the in-repo issue, and the fix lands with the set" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] && [ -n "$fix_commit" ] && git -C "$T/proj" cat-file -e main:lint-rule.txt &&
+  [ "$(wc -l <"$T/retro.log")" -eq 1 ] && [ "$(wc -l <"$T/correct.log")" -eq 1 ]
+'
+check "the report lists the issues, the fix with its commit and level, and the issue outside the repo" '
+  jq -e --arg c "$fix_commit" "(.issues | map(.id)) == [\"R1\", \"R2\"] and .fixes == [{issues: [\"R1\"], level: \"lint\", summary: \"Lint rule bans sleep in tests\", commit: \$c}] and .not_applied == [{issues: [\"R2\"], reason: \"In the global AGENTS.md, outside this repo\"}]" "$E/improvements.json" >/dev/null
+'
+check "the correct commit gets a lens check and a new proof with the report as its intent before the landing" '
+  intent="The commits named under fixes in $E/improvements.json come from the correct stage, which fixed repeated mistakes of this run: their intent is in that report." &&
+  grep -qF "to review git diff $passed..HEAD." "$T/prompt-feat-scope" && grep -qF "$intent" "$T/prompt-feat-scope" &&
+  [ "$(wc -l <"$T/interrogate.log")" -eq 2 ] && [ "$(tail -n 1 "$T/interrogate.log")" = "$(git -C "$T/proj" rev-parse main^)" ] &&
+  [ "$(grep -cF "$intent" "$T/prompt-set-interrogate")" -eq 1 ] &&
+  [ "$(jq -rs "map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "lenses:clean proof:passed retro:passed correct:passed lenses:clean proof:passed land:passed" ]
+'
+check "the correct prompt names the skill, the issues, the limits and the output file" '
+  [ "$(sed -n 1p "$T/prompt-set-correct")" = "Read $HOME/.claude/skills/correct/SKILL.md and follow it. The mistake classes are the issues in $E/logs/set-retro/issues.json: a retro of this factory run found them. Act only on issues in this repository, and list the others as not applied. Add no exception that needs a human'"'"'s approval: list that issue as not applied, with the reason. The spec is $S/spec.md and the tickets are in $S/issues. Ask no question." ] &&
+  grep -qF "Write the outcome of each issue to $E/logs/set-correct/outcomes.json as JSON:" "$T/prompt-set-correct"
+'
+
+setup; RETRO=two CORRECT=none run
+check "correct that fixes nothing lands the set at once with every issue not applied" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] && [ "$(wc -l <"$T/interrogate.log")" -eq 1 ] &&
+  [ "$(jq -c ".fixes, (.not_applied | length)" "$E/improvements.json" | tr "\n" " ")" = "[] 1 " ]
+'
+
+for case in "RETRO=duplicate:retro:two issues have the same id in $E/logs/set-retro/issues.json" \
+  "RETRO=missing:retro:retro did not write $E/logs/set-retro/issues.json" \
+  "RETRO=edit:retro:retro changed HEAD or the worktree" \
+  "RETRO=crash:retro:retro exited non-zero" \
+  "CORRECT=badcommit:correct:a fix commit is not a full hash of a commit that correct made in $E/logs/set-correct/outcomes.json" \
+  "CORRECT=missing:correct:an issue is not in exactly one entry in $E/logs/set-correct/outcomes.json" \
+  "CORRECT=crash:correct:correct exited non-zero"; do
+  setting=${case%%:*}; rest=${case#*:}; stage=${rest%%:*}; reason=${rest#*:}
+  setup; (cd "$T/proj" && env RETRO=two "$setting" "${F[@]}" run "$S") >"$T/run.log" 2>&1; rc=$?
+  check "$setting fails the set at $stage with the rule, and lands nothing" '
+    [ "$rc" -ne 0 ] && [ "$(st 01)" = ready-for-agent ] && [ "$(git -C "$T/proj" rev-list --count main)" -eq 1 ] &&
+    [ "$(jq -r ".set.stage + \": \" + .set.reason" "$E/stage.json")" = "$stage: $reason" ] &&
+    [ ! -e "$T/work/proj/feat/set/lint-rule.txt" ] &&
+    { [ "$stage" = retro ] || [ -z "$(git -C "$T/work/proj/feat/set" status --porcelain)" ]; }
+  '
+done
+(cd "$T/proj" && "${F[@]}" retry "$S" set); retry_rc=$?
+RETRO=two run
+check "a retry after a failed correct runs correct again and lands" '
+  [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] && [ "$(wc -l <"$T/correct.log")" -eq 2 ] && [ "$(wc -l <"$T/retro.log")" -eq 1 ] &&
+  [ -f "$E/logs/set-correct/correct.log" ] && [ -f "$E/logs/set-correct/correct-2.log" ]
+'
+
+setup; RETRO=two PROOF_FAIL_AFTER_CORRECT=1 run
+(cd "$T/proj" && "${F[@]}" retry "$S" set); retry_rc=$?
+RETRO=two run
+check "a restart after correct passed runs neither retro nor correct again" '
+  [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] && git -C "$T/proj" cat-file -e main:lint-rule.txt &&
+  [ "$(wc -l <"$T/retro.log")" -eq 1 ] && [ "$(wc -l <"$T/correct.log")" -eq 1 ]
+'
+
+for skill in retro correct writing-for-agents; do
+  setup
+  skill_file="$HOME/.claude/skills/$skill/SKILL.md"
+  mv "$skill_file" "$skill_file.disabled"
+  run
+  mv "$skill_file.disabled" "$skill_file"
+  check "preflight rejects a missing $skill skill on the builder host" '
     [ "$rc" -ne 0 ] && grep -q "missing $skill skill .*claude" "$T/run.log" && [ ! -e "$T/cli.log" ]
   '
 done

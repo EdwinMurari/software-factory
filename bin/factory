@@ -19,6 +19,9 @@ fi
 # start fresh.
 # The reviewer runs the set lenses and the interrogate seats; the design reviewer runs the code quality lens. The judge
 # runs interrogate.
+# After the final proof first passes, retro reviews every session of the set and correct fixes the issues in this
+# repository, once per landing. A commit by correct goes through the lenses and the final proof before the set lands.
+# factory/improvements.json reports the issues, the fixes and the issues not applied.
 # Each role is cli:model[:effort].
 set -euo pipefail
 
@@ -152,8 +155,48 @@ agent_command() {
   command_args=("${AGENT_SCOPE[@]}" "${command_args[@]}")
 }
 
+# fresh_log PREFIX: PREFIX, or PREFIX-2, PREFIX-3 and so on when an earlier attempt already wrote PREFIX.log. Every agent
+# log is a session that retro reads, so no attempt overwrites an earlier one.
+fresh_log() {
+  local n=1 p=$1
+  while [ -e "$p.log" ]; do n=$((n + 1)); p="$1-$n"; done
+  printf '%s\n' "$p"
+}
+
+# codex_sessions LOG MARKER OUT: write to OUT the rollout file of the Codex session that LOG names in its
+# "session id:" line, and of every session that it started, at any depth. A Codex subagent keeps its work in its own
+# rollout, not in LOG; its first line names its parent. Only rollouts changed since MARKER are read. OUT holds paths,
+# not copies, so the transcripts do not sync through .scratch.
+codex_sessions() {
+  local log=$1 marker=$2 out=$3 root="${CODEX_HOME:-$HOME/.codex}/sessions" id sid parent file i w s
+  local -A rollout_of=() parent_of=() seen=()
+  local want=() found=()
+  id="$(sed -n 's/^session id: //p' "$log" 2>/dev/null | head -n 1)"
+  [ -n "$id" ] || return 0
+  if [ -d "$root" ]; then
+    # The unit separator is not whitespace to read, so an empty parent stays an empty field.
+    while IFS=$'\x1f' read -r sid parent file; do
+      [ -n "$sid" ] || continue
+      rollout_of[$sid]=$file; parent_of[$sid]=$parent
+    done < <(find "$root" -name 'rollout-*.jsonl' -newer "$marker" 2>/dev/null | while IFS= read -r file; do
+      head -n 1 "$file" | jq -r --arg f "$file" \
+        '[.payload.id // "", ((try .payload.source.subagent.thread_spawn.parent_thread_id catch null) // ""), $f] | join("\u001f")' 2>/dev/null
+    done)
+  fi
+  want=("$id")
+  for ((i = 0; i < ${#want[@]}; i++)); do
+    w=${want[$i]}
+    [ -z "${seen[$w]:-}" ] || continue
+    seen[$w]=1
+    [ -z "${rollout_of[$w]:-}" ] || found+=("${rollout_of[$w]}")
+    for s in "${!parent_of[@]}"; do [ "${parent_of[$s]}" != "$w" ] || want+=("$s"); done
+  done
+  if [ "${#found[@]}" -gt 0 ]; then printf '%s\n' "${found[@]}"; fi | atomic "$out"
+}
+
 # agent ROLE DIR LOG [SESSION] <<<PROMPT: save the final message in LOG.md and full output in LOG.log. With SESSION,
-# the agent resumes the session whose id is in that file, or starts a session and saves its id there.
+# the agent resumes the session whose id is in that file, or starts a session and saves its id there. A Codex agent
+# also gets LOG.sessions (see codex_sessions).
 agent() {
   local rc=0 argv=() session="" i
   agent_command "$1" argv || { echo "unknown agent CLI in role $1" >"$3.log"; return 1; }
@@ -166,6 +209,7 @@ agent() {
       # A background task that reports late resumes the agent, so only the last result is its final message.
       jq -Rrn '[inputs | fromjson? | select(.type == "result") | .result // empty] | last // empty' "$3.log" >"$3.md" 2>/dev/null || true ;;
     codex)
+      : >"$3.sessions"   # the marker for codex_sessions, replaced by the list
       if [ -n "$session" ]; then
         # `codex exec resume` takes the options of exec but no -C.
         for i in "${!argv[@]}"; do [ "${argv[$i]}" != exec ] || break; done
@@ -174,7 +218,8 @@ agent() {
       else
         "${argv[@]}" -C "$2" -o "$3.md" - >"$3.log" 2>&1 6>&- 7>&- 8>&- || rc=$?
         [ -z "${4:-}" ] || session="$(sed -n 's/^session id: //p' "$3.log" | head -n 1)"
-      fi ;;
+      fi
+      codex_sessions "$3.log" "$3.sessions" "$3.sessions" || true ;;
   esac
   if [ "$rc" -eq 0 ] && [ -n "${4:-}" ] && [ -n "$session" ] && [ ! -s "$4" ]; then printf '%s\n' "$session" | atomic "$4"; fi
   return "$rc"
@@ -208,11 +253,11 @@ WRITING_TESTS="Run only the tests that you add or change. The full test suite ru
 LENS_VERDICT="Change no file. Keep the report short and precise: for each finding give the file and line, the defect and its effect, with no summary of the change. Approve a change that meets its spec and improves the code, even if it is not perfect. When a finding is one case of a wider defect in the change, name the wider defect. Label each finding required or optional: a required finding must change before merge. End your final message with exactly one line: VERDICT: FINDINGS if a finding is required, VERDICT: NITS if every finding is optional, or VERDICT: CLEAN."
 
 # write_step ID STAGE TASK [ROUND] [LOG]: run the builder session of ID (a ticket or set), to build or to fix a round,
-# and check its worktree.
+# and check its worktree. STEP_LOG is the log prefix that it used.
 write_step() {
   local id=$1 stage=$2 round=${4:-0} logp="$EVIDENCE/logs/$1-$2" before test_scope="" fix_skill="" fix_report="" who=builder
   [ "$round" -eq 0 ] || { logp+="-r$round-fix"; who=fixer; }
-  logp="${5:-$logp}"
+  logp="$(fresh_log "${5:-$logp}")"; STEP_LOG=$logp
   if [ "$stage" = build ] || [ "$round" -gt 0 ]; then test_scope=$'\n'"$WRITING_TESTS"; fi
   before="$(git -C "$WORK/$id" rev-parse HEAD)"
   # A fix works in poteto mode: fix the root cause, attack a premise that failed twice, prove that it works.
@@ -259,7 +304,7 @@ build() {
   fi
   stage_start "$id" build || return 1
   write_step "$id" build "Use $(skill_ref "$BUILDER" tdd) to build the ticket $(rel_file "$id"). The spec is $SET/spec.md. The agreed seams are in the spec's testing decisions. Ask no question." || return 1
-  [ "$(commits_ahead "$id")" -gt 0 ] || { fail "$id" build "no commits on $br" "$EVIDENCE/logs/$id-build.log"; return 1; }
+  [ "$(commits_ahead "$id")" -gt 0 ] || { fail "$id" build "no commits on $br" "$STEP_LOG.log"; return 1; }
   mark_passed "$id" build && stage_end "$id" build || return 1
 }
 
@@ -286,6 +331,8 @@ landing_cleanup() {
     ticket_clear "$id" || return 1
   done
   if [ "${1:-}" = normal ]; then stage_end set land || return 1; fi
+  # Retro and correct ran for this landing. A later landing of the same set gets its own. The report stays for the viewer.
+  rm -f "$EVIDENCE/markers/set-retro" "$EVIDENCE/markers/set-correct"
   rm -f "$LANDING"
 }
 
@@ -440,7 +487,8 @@ undo_merge() {
 # merge_in ID STAGE SOURCE: merge SOURCE into the integration branch. The builder session of ID resolves a conflict.
 # The fast check must pass on the result, or the branch goes back to where it was. ID is the ticket or set that fails.
 merge_in() {
-  local id=$1 stage=$2 src=$3 wt="$WORK/set" logp="$EVIDENCE/logs/$1-$2" before
+  local id=$1 stage=$2 src=$3 wt="$WORK/set" logp before
+  logp="$(fresh_log "$EVIDENCE/logs/$1-$2")"
   before="$(git -C "$wt" rev-parse HEAD)" || { fail "$id" "$stage" "cannot read $INTEGRATION"; return 1; }
   if ! git -C "$wt" merge-base --is-ancestor "$src" HEAD; then
     if ! git -C "$wt" merge -q --no-ff --no-edit "$src" >"$logp-git.log" 2>&1 6>&- 7>&- 8>&-; then
@@ -556,7 +604,7 @@ report_dir() {
 
 set_lenses() {
   local attempt round rc findings="" logs_dir="" report earlier="" reviewed="" task passed
-  local specs="The spec is $SET/spec.md and the tickets are in $SET/issues."
+  local specs="The spec is $SET/spec.md and the tickets are in $SET/issues.$(correct_intent)"
   local LENS_FINDINGS=() LENS_OPEN=()
   marker_passed set lenses && return 0
   # A retry keeps the earlier reports with findings and the fix reports.
@@ -641,22 +689,29 @@ set_proof() {
 
   dir="$(report_dir set-proof interrogate)" || return 1
   seats="$WORK/seats/${dir##*/}"
-  mkdir -p "$seats" || return 1
+  # Seat worktrees are removed after the proof. The seats' prompts, logs and reports stay in the evidence for retro.
+  mkdir -p "$seats" "$dir/seats" && : >"$dir/seats/.started" || return 1
   report="$dir/report.md"
   agent_command "$REVIEWER" argv || return 1
   printf -v seat_command '%q ' "${argv[@]}"
   case "${REVIEWER%%:*}" in
-    codex) seat_instructions="The command for one seat is: ${seat_command}-C <seat worktree> -o <seat report> - < <seat prompt>" ;;
+    codex) seat_instructions="The command for one seat is: ${seat_command}-C <seat worktree> -o <seat report> - < <seat prompt> > <seat log> 2>&1" ;;
     claude) seat_instructions="Run each command from its seat worktree. The command for one seat is: ${seat_command}< <seat prompt> > <seat log>" ;;
   esac
   read_step set proof "$JUDGE" "$dir/judge" 0 <<PROMPT || rc=$?
 Read $INTERROGATE_SKILL and follow it. It uses $ARENA_SKILL.
-Scope: git diff main...HEAD. Intent: the spec $SET/spec.md and the tickets in $SET/issues. Ask no question.
+Scope: git diff main...HEAD. Intent: the spec $SET/spec.md and the tickets in $SET/issues.$(correct_intent) Ask no question.
 Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them. $seat_instructions
-Put each seat's worktree, prompt and report under $seats. Write the output to $report.
+Put each seat's worktree under $seats, and its prompt, log and report under $dir/seats. Write the output to $report.
 VERDICT: CLEAN means that you keep no finding.
 Change no file in this worktree. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS.
 PROMPT
+  local seat_log
+  for seat_log in "$dir/seats/"*; do
+    [ -f "$seat_log" ] && [ "${seat_log%.sessions}" = "$seat_log" ] || continue
+    grep -q '^session id: ' "$seat_log" 2>/dev/null || continue
+    codex_sessions "$seat_log" "$dir/seats/.started" "${seat_log%.log}.sessions" || true
+  done
   [ "$rc" -ne 1 ] || return 1
   [ -s "$report" ] && mv -- "$report" "$dir/interrogate.md" \
     || { fail set proof "interrogate did not write a report" "$dir/judge.log"; return 1; }
@@ -683,6 +738,99 @@ PROMPT
   clean_proof_seats || { fail set fix "cannot remove interrogate seat worktrees" "$report" "$round"; return 1; }
   [ "$rc" -eq 0 ] && stage_end set fix passed "$round" && return 2
   return 1
+}
+
+# ---- retro and correct: after the final proof first passes, before the landing ----
+# Retro reviews every session of the set and lists issues; correct fixes the issues in this repository. Both run once
+# per landing: their markers do not depend on the commit, so a later lens fix, proof or merge of main does not repeat them.
+# A commit by correct goes through the lens check and the final proof again before the set lands.
+RETRO_CATEGORIES='["Navigation","Automated checks","Coding standards","Global AGENTS.md","Tool economy","No-ops","Information access"]'
+CORRECT_LEVELS='["architecture","types","lint","test","docs"]'
+ran_once() { [ -f "$EVIDENCE/markers/set-$1" ]; }
+
+# correct_intent: the intent of the commits of correct, once it made any. Without it, a reviewer that checks the change
+# against the spec reports them as out of scope.
+correct_intent() {
+  ran_once correct && jq -e '.fixes | length > 0' "$EVIDENCE/improvements.json" >/dev/null 2>&1 || return 0
+  echo " The commits named under fixes in $EVIDENCE/improvements.json come from the correct stage, which fixed repeated mistakes of this run: their intent is in that report."
+}
+
+# A JSON summary or reason is one line of 1 to 120 characters.
+JQ_LINE='def line: type == "string" and length > 0 and length <= 120 and (test("\n") | not);'
+
+# issues_error FILE: the first rule that the retro issues file breaks, or nothing.
+issues_error() {
+  jq -r --argjson cats "$RETRO_CATEGORIES" "$JQ_LINE"'
+    if type != "object" or (.issues | type) != "array" then "issues is not a list"
+    elif any(.issues[]; type != "object" or (.id | type) != "string" or .id == "") then "an issue has no id"
+    elif ([.issues[].id] | length) != ([.issues[].id] | unique | length) then "two issues have the same id"
+    elif any(.issues[]; .category as $c | $cats | any(. == $c) | not) then "an issue has an unknown category"
+    elif any(.issues[]; .summary | line | not) then "an issue summary is not one line of 1 to 120 characters"
+    else empty end' "$1" 2>/dev/null || echo "the file is not valid JSON"
+}
+
+# outcomes_error FILE ISSUES COMMITS: the first rule that the correct outcomes file breaks, or nothing. COMMITS is a JSON
+# list of the commits that correct made.
+outcomes_error() {
+  jq -r --slurpfile issues "$2" --argjson commits "$3" --argjson levels "$CORRECT_LEVELS" "$JQ_LINE"'
+    if type != "object" or (.fixes | type) != "array" or (.not_applied | type) != "array" then "fixes and not_applied are not both lists"
+    elif any(.fixes[], .not_applied[]; type != "object" or (.issues | type) != "array" or (.issues | length) == 0) then "an entry names no issue"
+    elif ([.fixes[].issues[], .not_applied[].issues[]] | sort) != ([$issues[0].issues[].id] | sort) then "an issue is not in exactly one entry"
+    elif any(.fixes[]; .level as $l | $levels | any(. == $l) | not) then "a fix has an unknown level"
+    elif any(.fixes[]; .summary | line | not) then "a fix summary is not one line of 1 to 120 characters"
+    elif any(.not_applied[]; .reason | line | not) then "a not-applied reason is not one line of 1 to 120 characters"
+    elif any(.fixes[]; .commit as $c | $commits | any(. == $c) | not) then "a fix commit is not a full hash of a commit that correct made"
+    else empty end' "$1" 2>/dev/null || echo "the file is not valid JSON"
+}
+
+set_retro() {
+  local dir="$EVIDENCE/logs/set-retro" out logp wt="$WORK/set" head ref err
+  ran_once retro && return 0
+  stage_start set retro || return 1
+  mkdir -p "$dir" || return 1
+  out="$dir/issues.json"; rm -f "$out"
+  logp="$(fresh_log "$dir/retro")"
+  head="$(git -C "$wt" rev-parse HEAD)" && ref="$(git -C "$wt" symbolic-ref -q HEAD)" || return 1
+  agent "$BUILDER" "$wt" "$logp" <<PROMPT || { fail set retro "retro exited non-zero" "$logp.log"; return 1; }
+Read $RETRO_SKILL and follow it. The session to review is this factory run of the ticket set $SET, with every earlier run of it. Its sessions are the agent logs under $EVIDENCE/logs: each .log file is a full transcript, and each .sessions file lists Codex rollout files of more sessions. The rest of $EVIDENCE is evidence too: timeline.jsonl, the lens reports, the fix replies and the interrogate reports. The spec is $SET/spec.md and the tickets are in $SET/issues. Ask no question.
+Change no file in this worktree. Write the issues that you present to $out as JSON: {"issues": [{"id": "R1", "category": "<one of: Navigation, Automated checks, Coding standards, Global AGENTS.md, Tool economy, No-ops, Information access>", "summary": "<one line, at most 120 characters>"}]}. If you find no issue, write {"issues": []}.
+PROMPT
+  worktree_unchanged "$wt" "$head" "$ref" || { fail set retro "retro changed HEAD or the worktree" "$logp.log"; return 1; }
+  [ -f "$out" ] || { fail set retro "retro did not write $out" "$logp.log"; return 1; }
+  err="$(issues_error "$out")"
+  [ -z "$err" ] || { fail set retro "$err in $out" "$out"; return 1; }
+  jq '{issues: .issues, fixes: [], not_applied: []}' "$out" | atomic "$EVIDENCE/improvements.json" || return 1
+  mark_passed set retro && stage_end set retro
+}
+
+# set_correct: return 2 when correct committed, so the lenses and the final proof check its commits.
+set_correct() {
+  local dir="$EVIDENCE/logs/set-correct" issues="$EVIDENCE/logs/set-retro/issues.json" out logp wt="$WORK/set" before
+  local commits err
+  ran_once correct && return 0
+  stage_start set correct || return 1
+  if jq -e '.issues | length == 0' "$issues" >/dev/null; then
+    mark_passed set correct && stage_end set correct skipped; return
+  fi
+  mkdir -p "$dir" || return 1
+  out="$dir/outcomes.json"; rm -f "$out"
+  logp="$(fresh_log "$dir/correct")"
+  before="$(git -C "$wt" rev-parse HEAD)" || return 1
+  # A fresh session: correct needs a view of the whole repository, not the context of the set's fixes.
+  agent "$BUILDER" "$wt" "$logp" <<PROMPT || { undo_merge "$before"; fail set correct "correct exited non-zero" "$logp.log"; return 1; }
+Read $CORRECT_SKILL and follow it. The mistake classes are the issues in $issues: a retro of this factory run found them. Act only on issues in this repository, and list the others as not applied. Add no exception that needs a human's approval: list that issue as not applied, with the reason. The spec is $SET/spec.md and the tickets are in $SET/issues. Ask no question.
+Work only in this worktree, on branch $INTEGRATION. Make one commit for each class that you fix, and make $VERIFY check pass. Do not push, touch main or other worktrees, or edit a ticket's Status line.
+Write the outcome of each issue to $out as JSON: {"fixes": [{"issues": ["R1"], "level": "<architecture, types, lint, test or docs>", "summary": "<one line, at most 120 characters>", "commit": "<full commit hash>"}], "not_applied": [{"issues": ["R2"], "reason": "<one line, at most 120 characters>"}]}. Put each issue in exactly one entry.
+PROMPT
+  settled set correct "$logp" 0 || { undo_merge "$before"; return 1; }
+  [ -f "$out" ] || { undo_merge "$before"; fail set correct "correct did not write $out" "$logp.log"; return 1; }
+  commits="$(git -C "$wt" rev-list "$before..HEAD" | jq -Rsc 'split("\n") | map(select(. != ""))')" || return 1
+  err="$(outcomes_error "$out" "$issues" "$commits")"
+  [ -z "$err" ] || { undo_merge "$before"; fail set correct "$err in $out" "$out"; return 1; }
+  jq -n --slurpfile i "$issues" --slurpfile o "$out" '{issues: $i[0].issues, fixes: $o[0].fixes, not_applied: $o[0].not_applied}' \
+    | atomic "$EVIDENCE/improvements.json" || return 1
+  mark_passed set correct && stage_end set correct || return 1
+  [ "$(git -C "$wt" rev-parse HEAD)" = "$before" ] || return 2
 }
 
 # set_land IDS...: fast-forward main to the integration branch and mark IDS done in one commit.
@@ -758,6 +906,9 @@ set_job() {
   for round in $(seq 1 "$MAX_ROUNDS"); do
     set_merge_main && set_lenses || return 1
     stage=proof; rc=0; set_proof "$round" || rc=$?
+    [ "$rc" -ne 2 ] || continue
+    [ "$rc" -eq 0 ] && heartbeat_alive set || return 1
+    stage=correct; set_retro && set_correct || rc=$?
     [ "$rc" -ne 2 ] || continue
     [ "$rc" -eq 0 ] && heartbeat_alive set || return 1
     stage=land; set_land $ids || rc=$?
@@ -857,6 +1008,9 @@ preflight() {
     installed_skill_file "$lens_cli" "$skill" >/dev/null || die "missing lens skill $skill for $lens_cli on this host"
   done
   FIX_SKILL="$(installed_skill_file "${BUILDER%%:*}" poteto-mode)" || die "missing poteto-mode skill for ${BUILDER%%:*} on this host"
+  RETRO_SKILL="$(installed_skill_file "${BUILDER%%:*}" retro)" || die "missing retro skill for ${BUILDER%%:*} on this host"
+  installed_skill_file "${BUILDER%%:*}" writing-for-agents >/dev/null || die "missing writing-for-agents skill used by retro for ${BUILDER%%:*} on this host"
+  CORRECT_SKILL="$(installed_skill_file "${BUILDER%%:*}" correct)" || die "missing correct skill for ${BUILDER%%:*} on this host"
   INTERROGATE_SKILL="$(installed_skill_file "$judge_cli" interrogate)" || die "missing interrogate skill for $judge_cli on this host"
   ARENA_SKILL="$(installed_skill_file "$judge_cli" arena)" || die "missing arena skill used by interrogate for $judge_cli on this host"
   [ ! -f "$EVIDENCE/halt" ] || die "$FEATURE is halted after a landing failed"
@@ -933,7 +1087,7 @@ start_job() {
   else ticket_state "$1" running build 0 || return 1; ( ticket_job "$1" ) &
   fi
   JOBS[$!]=$1
-  if [ "$1" = set ]; then log "start: the ticket set's lenses, final proof and landing"; else log "start: $1; builder $BUILDER, reviewer $REVIEWER"; fi
+  if [ "$1" = set ]; then log "start: the ticket set's lenses, final proof, retro, correct and landing"; else log "start: $1; builder $BUILDER, reviewer $REVIEWER"; fi
 }
 stop_job_processes() {
   local pid=$1
@@ -1109,8 +1263,10 @@ parallel: code-review, thermo-nuclear-review, thermo-nuclear-code-quality-review
 principle-test-behavior-not-implementation. A lens ends with FINDINGS (a finding is required), NITS (every finding is
 optional) or CLEAN. The set's builder session fixes the required findings. The loop ends when a round has no required
 finding, or fails at round 15. The first round reviews the whole change; a later round only checks the findings and
-their fix. Override the roles with BUILDER (builds, proofs, review fixes and merge conflicts), REVIEWER (the set lenses
-and interrogate seats), DESIGN_REVIEWER (the code quality lens) or JUDGE (interrogate).
+their fix. After the final proof, retro reviews every session of the set and correct fixes the issues in this
+repository; their commits go through the lenses and the proof again. factory/improvements.json is the report.
+Override the roles with BUILDER (builds, proofs, review fixes, merge conflicts, retro and correct), REVIEWER (the set
+lenses and interrogate seats), DESIGN_REVIEWER (the code quality lens) or JUDGE (interrogate).
 Use cli:model[:effort] for each role.
 USAGE
      exit 2 ;;

@@ -20,7 +20,7 @@ One invocation of the factory over one ticket set. A later run resumes the same 
 _Avoid_: Job, instance, pipeline
 
 **Stage**:
-Where a ticket or the ticket set is in its path. A ticket's stages are build and merge. The set merges `main` into the integration branch, then runs lenses, fixes any findings, runs the final proof and lands.
+Where a ticket or the ticket set is in its path. A ticket's stages are build and merge. The set merges `main` into the integration branch, then runs lenses, fixes any findings, runs the final proof, runs retro and correct once, and lands.
 _Avoid_: Step, phase
 
 **Lens**:
@@ -49,3 +49,12 @@ The worker runs the full test suite and uses the project's verify skill. The jud
 **Verification**:
 Proof of the ticket set's behaviour on the integration branch, on a real running instance, through the project's verify skill. Every project has one.
 _Avoid_: Acceptance check
+
+**Retro**:
+The set stage after the final proof first passes. A read-only builder session uses the `retro` skill on every session of the set and lists the issues it found.
+
+**Correct**:
+The set stage after retro. A fresh builder session uses the `correct` skill to fix each retro issue in this repository, with one commit for each class. Its commits go through the lenses and the final proof before the set lands.
+
+**Improvement report**:
+`factory/improvements.json`: the retro issues, the fixes by correct with their commits, and the issues not applied. The factory checks it, and the run viewer shows it.

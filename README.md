@@ -123,9 +123,37 @@ Rules for the loop:
 1. The builder runs the full test suite.
 2. The builder proves the set on a real instance with the project's verify skill.
 3. The judge runs `interrogate` with two reviewer seats. The builder fixes every finding that `interrogate` keeps.
-4. The factory fast-forwards local `main`. One commit marks the tickets done and adds the interrogate reports, with the reasons for dropped findings.
+4. Retro and correct run once (see below).
+5. The factory fast-forwards local `main`. One commit marks the tickets done and adds the interrogate reports, with the reasons for dropped findings.
 
 When a proof fix changes code, the lenses review the diff since the commit they passed. After a merge of `main`, they review the whole change. A commit that changes only `.scratch/` keeps the passed stages. A retry on the same commit reuses a passed verification.
+
+### Retro and correct
+
+After the final proof first passes, two set stages look back at the run and fix its repeated mistakes. Upstream skills own the work; the factory gives each one only the evidence and the output file.
+
+1. **`retro`**: a read-only builder session uses the `retro` skill on every session of the set. It writes `logs/set-retro/issues.json`.
+2. **`correct`**: a fresh builder session uses the `correct` skill on those issues. It fixes each issue in this repository at the highest level that works (architecture, types, lint, test, docs), with one commit for each class. It adds no exception that needs a human's approval. It writes `logs/set-correct/outcomes.json`.
+
+- If `retro` finds no issue, `correct` is skipped.
+- If `correct` commits, the lenses check its diff and the final proof runs again before the set lands. The lenses and `interrogate` get the report as the intent of those commits.
+- Both run once per landing. A later lens fix, proof or restart does not run them again. A failure fails the set at that stage, and `factory retry <set> set` runs it again. A failed `correct` leaves the integration branch as it was before `correct`.
+
+The factory checks both files and writes one report, `factory/improvements.json`. The run viewer shows it:
+
+```json
+{
+  "issues": [{ "id": "R1", "category": "Automated checks", "summary": "Tests sleep to wait for the server" }],
+  "fixes": [{ "issues": ["R1"], "level": "lint", "summary": "Lint rule bans sleep in tests", "commit": "<full hash>" }],
+  "not_applied": [{ "issues": ["R2"], "reason": "In the global AGENTS.md, outside this repo" }]
+}
+```
+
+`category` is a `retro` category, and `level` is a `correct` level. Each summary and reason is one line of at most 120 characters. Each issue is in exactly one fix or not-applied entry. Each fix commit is a commit that `correct` made.
+
+### Every session stays findable
+
+`retro` reads `factory/logs/`. Each agent's `.log` is its full transcript: `stream-json` for Claude, the `codex exec` output for Codex. No attempt overwrites an earlier log: a later attempt gets `-2`, `-3` and so on. A Codex agent also gets a `.sessions` file that lists its rollout file and those of its subagents in `~/.codex/sessions`. Each interrogate seat keeps its prompt, log and report in `logs/set-proof/<n>/seats/`.
 
 ## Roles
 
@@ -133,7 +161,7 @@ Each role is `cli:model[:effort]`. To change a role, set its environment variabl
 
 | Role | Work | Default |
 | --- | --- | --- |
-| `BUILDER` | Builds, merge conflicts, proof, and fixes after set reviews (with `poteto-mode`) | `claude:claude-opus-5-5:medium` |
+| `BUILDER` | Builds, merge conflicts, proof, fixes after set reviews (with `poteto-mode`), `retro` and `correct` | `claude:claude-opus-5-5:medium` |
 | `REVIEWER` | Four set lenses and the interrogate seats | `codex:gpt-6.2-sol:high` |
 | `DESIGN_REVIEWER` | The `thermo-nuclear-code-quality-review` lens | `claude:claude-opus-5-5:high` |
 | `JUDGE` | The interrogate parent (needs `interrogate` and `arena`) | `claude:claude-opus-5-5:medium` |

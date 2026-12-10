@@ -163,6 +163,13 @@ fresh_log() {
   printf '%s\n' "$p"
 }
 
+# last_log PREFIX: the newest attempt that fresh_log named, or PREFIX when none ran.
+last_log() {
+  local n=1 p=$1 last=$1
+  while [ -e "$p.log" ]; do last=$p; n=$((n + 1)); p="$1-$n"; done
+  printf '%s\n' "$last"
+}
+
 # codex_sessions LOG MARKER OUT: write to OUT the rollout file of the Codex session that LOG names in its
 # "session id:" line, and of every session that it started, at any depth. A Codex subagent keeps its work in its own
 # rollout, not in LOG; its first line names its parent. Only rollouts changed since MARKER are read. OUT holds paths,
@@ -180,7 +187,8 @@ codex_sessions() {
       rollout_of[$sid]=$file; parent_of[$sid]=$parent
     done < <(find "$root" -name 'rollout-*.jsonl' -newer "$marker" 2>/dev/null | while IFS= read -r file; do
       head -n 1 "$file" | jq -r --arg f "$file" \
-        '[.payload.id // "", ((try .payload.source.subagent.thread_spawn.parent_thread_id catch null) // ""), $f] | join("\u001f")' 2>/dev/null
+        '[.payload.id // "", ((try .payload.source.subagent.thread_spawn.parent_thread_id catch null) // ""), $f] | join("\u001f")' 2>/dev/null \
+        || true   # a rollout that is unreadable or still being written must not hide the others
     done)
   fi
   want=("$id")
@@ -345,7 +353,7 @@ build() {
         || { fail "$id" build "cannot create worktree $wt on $br" "$logp"; return 1; }
     fi
   fi
-  [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$id" build "uncommitted or untracked files in $wt" "$EVIDENCE/logs/$id-build.log"; return 1; }
+  [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$id" build "uncommitted or untracked files in $wt" "$(last_log "$EVIDENCE/logs/$id-build").log"; return 1; }
   if [ "$(commits_ahead "$id")" -gt 0 ] || build_completed "$id"; then
     settled "$id" build "$EVIDENCE/logs/$id-build" 0 || return 1
     marker_passed "$id" build && return 0
@@ -805,32 +813,36 @@ correct_intent() {
   echo " The commits named under fixes in $EVIDENCE/improvements.json come from the correct stage, which fixed repeated mistakes of this run: their intent is in that report."
 }
 
-# A JSON summary or reason is one line of 1 to 120 characters.
-JQ_LINE='def line: type == "string" and length > 0 and length <= 120 and (test("\n") | not);'
+# A JSON id, summary or reason is one line of 1 to 120 characters.
+JQ_LINE='def line: type == "string" and length > 0 and length <= 120 and (test("[\r\n]") | not);'
 
 # issues_error FILE: the first rule that the retro issues file breaks, or nothing.
+# jq reads an empty file as no value at all, so each check reads the whole file (-s) and wants exactly one object.
 issues_error() {
-  jq -r --argjson cats "$RETRO_CATEGORIES" "$JQ_LINE"'
-    if type != "object" or (.issues | type) != "array" then "issues is not a list"
-    elif any(.issues[]; type != "object" or (.id | type) != "string" or .id == "") then "an issue has no id"
+  jq -rs --argjson cats "$RETRO_CATEGORIES" "$JQ_LINE"'
+    if length != 1 or (.[0] | type) != "object" then "the file is not one JSON object" else .[0] |
+    if (.issues | type) != "array" then "issues is not a list"
+    elif any(.issues[]; type != "object") then "an issue is not an object"
+    elif any(.issues[]; .id | line | not) then "an issue id is not one line of 1 to 120 characters"
     elif ([.issues[].id] | length) != ([.issues[].id] | unique | length) then "two issues have the same id"
     elif any(.issues[]; .category as $c | $cats | any(. == $c) | not) then "an issue has an unknown category"
     elif any(.issues[]; .summary | line | not) then "an issue summary is not one line of 1 to 120 characters"
-    else empty end' "$1" 2>/dev/null || echo "the file is not valid JSON"
+    else empty end end' "$1" 2>/dev/null || echo "the file is not valid JSON"
 }
 
 # outcomes_error FILE ISSUES COMMITS: the first rule that the correct outcomes file breaks, or nothing. COMMITS is a JSON
 # list of the commits that correct made.
 outcomes_error() {
-  jq -r --slurpfile issues "$2" --argjson commits "$3" --argjson levels "$CORRECT_LEVELS" "$JQ_LINE"'
-    if type != "object" or (.fixes | type) != "array" or (.not_applied | type) != "array" then "fixes and not_applied are not both lists"
+  jq -rs --slurpfile issues "$2" --argjson commits "$3" --argjson levels "$CORRECT_LEVELS" "$JQ_LINE"'
+    if length != 1 or (.[0] | type) != "object" then "the file is not one JSON object" else .[0] |
+    if (.fixes | type) != "array" or (.not_applied | type) != "array" then "fixes and not_applied are not both lists"
     elif any(.fixes[], .not_applied[]; type != "object" or (.issues | type) != "array" or (.issues | length) == 0) then "an entry names no issue"
     elif ([.fixes[].issues[], .not_applied[].issues[]] | sort) != ([$issues[0].issues[].id] | sort) then "an issue is not in exactly one entry"
     elif any(.fixes[]; .level as $l | $levels | any(. == $l) | not) then "a fix has an unknown level"
     elif any(.fixes[]; .summary | line | not) then "a fix summary is not one line of 1 to 120 characters"
     elif any(.not_applied[]; .reason | line | not) then "a not-applied reason is not one line of 1 to 120 characters"
     elif any(.fixes[]; .commit as $c | $commits | any(. == $c) | not) then "a fix commit is not a full hash of a commit that correct made"
-    else empty end' "$1" 2>/dev/null || echo "the file is not valid JSON"
+    else empty end end' "$1" 2>/dev/null || echo "the file is not valid JSON"
 }
 
 set_retro() {
@@ -853,6 +865,26 @@ PROMPT
   mark_passed set retro && stage_end set retro
 }
 
+# The commit before correct, kept on disk while correct runs, so a stopped run can undo partial commits.
+correct_before() { printf '%s\n' "$EVIDENCE/markers/set-correct-before"; }
+
+# undo_correct COMMIT: put the integration branch back where it was before correct, also when correct left the branch.
+undo_correct() {
+  local wt="$WORK/set"
+  git -C "$wt" merge --abort >/dev/null 2>&1 6>&- 7>&- 8>&- || true
+  git -C "$wt" checkout -q -f "$INTEGRATION" 6>&- 7>&- 8>&- && git -C "$wt" reset -q --hard "$1" 6>&- 7>&- 8>&- \
+    && git -C "$wt" clean -fdq 6>&- 7>&- 8>&- && rm -f "$(correct_before)"
+}
+
+# recover_correct: a run that stopped during correct left its commits unchecked. Undo them before the lenses see them;
+# correct then runs again.
+recover_correct() {
+  local before
+  before="$(cat "$(correct_before)" 2>/dev/null)" || return 0
+  if ran_once correct; then rm -f "$(correct_before)"; return; fi
+  undo_correct "$before" || { fail set correct "cannot undo the commits of a stopped correct" ""; return 1; }
+}
+
 # set_correct: return 2 when correct committed, so the lenses and the final proof check its commits.
 set_correct() {
   local dir="$EVIDENCE/logs/set-correct" issues="$EVIDENCE/logs/set-retro/issues.json" out logp wt="$WORK/set" before
@@ -865,21 +897,23 @@ set_correct() {
   mkdir -p "$dir" || return 1
   out="$dir/outcomes.json"; rm -f "$out"
   logp="$(fresh_log "$dir/correct")"
-  before="$(git -C "$wt" rev-parse HEAD)" || return 1
+  before="$(git -C "$wt" rev-parse HEAD)" && printf '%s\n' "$before" | atomic "$(correct_before)" || return 1
   # A fresh session: correct needs a view of the whole repository, not the context of the set's fixes.
-  agent "$BUILDER" "$wt" "$logp" <<PROMPT || { undo_merge "$before"; fail set correct "correct exited non-zero" "$logp.log"; return 1; }
+  agent "$BUILDER" "$wt" "$logp" <<PROMPT || { undo_correct "$before"; fail set correct "correct exited non-zero" "$logp.log"; return 1; }
 Read $CORRECT_SKILL and follow it. The mistake classes are the issues in $issues: a retro of this factory run found them. Act only on issues in this repository, and list the others as not applied. Add no exception that needs a human's approval: list that issue as not applied, with the reason. The spec is $SET/spec.md and the tickets are in $SET/issues. Ask no question.
 Work only in this worktree, on branch $INTEGRATION. Make one commit for each class that you fix, and make $VERIFY check pass. Do not push, touch main or other worktrees, or edit a ticket's Status line.
 Write the outcome of each issue to $out as JSON: {"fixes": [{"issues": ["R1"], "level": "<architecture, types, lint, test or docs>", "summary": "<one line, at most 120 characters>", "commit": "<full commit hash>"}], "not_applied": [{"issues": ["R2"], "reason": "<one line, at most 120 characters>"}]}. Put each issue in exactly one entry.
 PROMPT
-  settled set correct "$logp" 0 || { undo_merge "$before"; return 1; }
-  [ -f "$out" ] || { undo_merge "$before"; fail set correct "correct did not write $out" "$logp.log"; return 1; }
+  settled set correct "$logp" 0 || { undo_correct "$before"; return 1; }
+  git -C "$wt" merge-base --is-ancestor "$before" HEAD \
+    || { undo_correct "$before"; fail set correct "correct rewrote the history of $INTEGRATION" "$logp.log"; return 1; }
+  [ -f "$out" ] || { undo_correct "$before"; fail set correct "correct did not write $out" "$logp.log"; return 1; }
   commits="$(git -C "$wt" rev-list "$before..HEAD" | jq -Rsc 'split("\n") | map(select(. != ""))')" || return 1
   err="$(outcomes_error "$out" "$issues" "$commits")"
-  [ -z "$err" ] || { undo_merge "$before"; fail set correct "$err in $out" "$out"; return 1; }
+  [ -z "$err" ] || { undo_correct "$before"; fail set correct "$err in $out" "$out"; return 1; }
   jq -n --slurpfile i "$issues" --slurpfile o "$out" '{issues: $i[0].issues, fixes: $o[0].fixes, not_applied: $o[0].not_applied}' \
     | atomic "$EVIDENCE/improvements.json" || return 1
-  mark_passed set correct && stage_end set correct || return 1
+  mark_passed set correct && rm -f "$(correct_before)" && stage_end set correct || return 1
   [ "$(git -C "$wt" rev-parse HEAD)" = "$before" ] || return 2
 }
 
@@ -953,6 +987,7 @@ set_job() {
   local ids round rc stage
   set +m  # The set job already has its own process group. Keep all lens agents in it for cleanup.
   ids="$(merged_ids)"
+  recover_correct || return 1
   for round in $(seq 1 "$MAX_ROUNDS"); do
     set_merge_main && set_lenses || return 1
     stage=proof; rc=0; set_proof "$round" || rc=$?

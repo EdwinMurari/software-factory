@@ -28,7 +28,7 @@ set -euo pipefail
 # Outside Syncthing, so worktrees never sync between hosts.
 WORK_ROOT="${WORK_ROOT:-$([ -d /srv/appdata/berry ] && echo /srv/appdata/berry/work || echo "$HOME/.local/share/factory/work")}"
 BUILDER="${BUILDER:-claude:claude-opus-5-5:medium}"
-REVIEWER="${REVIEWER:-codex:gpt-6.2-sol:high}"
+REVIEWER="${REVIEWER:-codex:gpt-6.1-sol:medium}"
 DESIGN_REVIEWER="${DESIGN_REVIEWER:-claude:claude-opus-5-5:high}"
 JUDGE="${JUDGE:-claude:claude-opus-5-5:medium}"
 HEARTBEAT_SECS="${HEARTBEAT_SECS:-10}"

@@ -33,13 +33,14 @@ while [ $# -gt 0 ]; do
     -C) dir=$2; shift ;;
     -o) out=$2; shift ;;
     -m|--model) model=$2; shift ;;
+    codex-*) sid=$1; printf -- "--resume %s %s\n" "$sid" "${PWD##*/}" >>"$FAKE_STATE/sessions.log" ;;
     --session-id|--resume) printf '%s %s %s\n' "$1" "$2" "${PWD##*/}" >>"$FAKE_STATE/sessions.log"; sid=$2; shift ;;
   esac
   shift
 done
 # A fake Codex session writes its rollout as the real CLI does. CODEX_CHILD=1 adds a subagent and its own subagent.
 if [ "$cli" = codex ]; then
-  sid="codex-$RANDOM$RANDOM"; echo "session id: $sid"
+  sid=${sid:-codex-$RANDOM$RANDOM}; echo "session id: $sid"
   rdir="$HOME/.codex/sessions/2026/12/07"; mkdir -p "$rdir"
   jq -nc --arg id "$sid" '{type: "session_meta", payload: {id: $id, source: "exec"}}' >"$rdir/rollout-2026-12-07T00-00-00-$sid.jsonl"
   if [ "${CODEX_CHILD:-}" = 1 ]; then
@@ -405,8 +406,9 @@ check "a missing performance decision records a failed proof and prevents landin
 '
 setup; RETRO=external run
 check "factory findings stay separate and one builder corrects the project" '
-  [ "$rc" -eq 0 ] && [ "$(grep -c "^--session-id " "$T/sessions.log")" -eq 1 ] &&
-  [ "$(cut -d" " -f2 "$T/sessions.log" | sort -u | wc -l)" -eq 1 ] &&
+  [ "$rc" -eq 0 ] && id="$(cat "$E/sessions/set")" &&
+  grep -qx "session id: $id" "$E/logs/01-build.log" &&
+  [ "$(cut -d" " -f2 "$T/sessions.log" | sort -u)" = "$id" ] &&
   "${F[@]}" followups "$T/proj" >"$T/followups" &&
   grep -q "^factory.*R2" "$T/followups" && [ "$(wc -l <"$T/followups")" -eq 1 ] &&
   "${F[@]}" followups "$T/proj" | cmp - "$T/followups"
@@ -436,7 +438,7 @@ chmod +x "$T/bin/systemd-run"
 setup
 echo 'AGENT_MEMORY_MAX="8G"' >>.factory.env
 echo base >shared.txt; git add -A; git commit -qm config
-REQUIRE_SCOPE=1 FAKE=conflict RV='feat-performance/gpt-6.1-sol/1=FINDINGS' run
+REQUIRE_SCOPE=1 FAKE=conflict RV='feat-performance/claude-opus-5-5/1=FINDINGS' run
 check "the capped run lands after scoped worker, judge and seat launches" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
   [ "$(sort -u "$T/scoped-agents")" = "$(printf "%s\n" build fix interrogate lens merge proof retro seat)" ] &&
@@ -490,8 +492,8 @@ check "heartbeat writer has stopped after the run" "[ -n '$heartbeat_pid' ] && {
 check "snapshot holds no done or set entry" "[ \"\$(jq -r 'keys | length' $E/stage.json)\" = 0 ]"
 check "build evidence has the final message" "[ \"\$(cat $E/logs/01-build.md)\" = ok ]"
 check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"proof\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
-check "the reviewer defaults to Codex sol at medium effort" "grep -q 'codex.*-m gpt-6.1-sol.*model_reasoning_effort=\"medium\"' $T/cli.log"
-check "the builder defaults to Claude Opus at medium effort" "grep -qF '$HOME/.claude/skills/tdd/SKILL.md' $T/prompt-01-build && grep -q 'claude.*--model claude-opus-5-5 --effort medium' $T/cli.log"
+check "the reviewer defaults to Claude Opus at medium effort" "grep -q 'claude.*--model claude-opus-5-5 --effort medium' $T/cli.log"
+check "the builder defaults to Codex Astra at medium effort" "grep -qF '$HOME/.agents/skills/tdd/SKILL.md' $T/prompt-01-build && grep -q 'codex.*-m gpt-6.3-astra.*model_reasoning_effort=\"medium\"' $T/cli.log"
 check "the design reviewer runs the code quality lens on Claude Opus at high effort" "grep -qF '$HOME/.claude/skills/thermo-nuclear-code-quality-review/SKILL.md' $T/prompt-feat-quality && grep -q 'claude.*--model claude-opus-5-5 --effort high' $T/cli.log && grep -qF 'thermo-nuclear-review/SKILL.md' $T/prompt-feat-defects"
 
 echo "== integration branch"
@@ -553,7 +555,7 @@ run
 check "an unrecorded earlier exit fails without restarting" "[ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.\"01\".state' $E/stage.json)\" = failed ] && [ \"\$(st 02)\" = ready-for-agent ]"
 
 echo "== Claude usage limit"
-setup; LIMIT_MARGIN_SECS=0 FAKE_LIMIT=1 run
+setup; BUILDER=claude:builder-test:medium LIMIT_MARGIN_SECS=0 FAKE_LIMIT=1 run
 check "a builder that hits the usage limit resumes its session after the reset and the set lands" '
   [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] && [ "$(tr "\n" " " <"$T/limit.log")" = "limited continued " ] &&
     id="$(cat "$E/sessions/set")" && [ "$(grep " 01$" "$T/sessions.log" | head -n 2)" = "$(printf -- "--session-id %s 01\n--resume %s 01" "$id" "$id")" ]
@@ -562,7 +564,7 @@ check "the build log keeps both attempts and the run log names the reset time" '
   [ "$(grep -c "\"subtype\":\"init\"" "$E/logs/01-build.log")" = 1 ] && grep -q rate_limit_event "$E/logs/01-build.log" &&
     [ "$(cat "$E/logs/01-build.md")" = ok ] && grep -q "hit the Claude usage limit; it resumes after .* A[E][SD]T" "$T/run.log"
 '
-setup; LIMIT_MARGIN_SECS=0 LIMIT_MAX_WAITS=2 FAKE_LIMIT=9 run
+setup; BUILDER=claude:builder-test:medium LIMIT_MARGIN_SECS=0 LIMIT_MAX_WAITS=2 FAKE_LIMIT=9 run
 check "a limit that does not reset fails the ticket after the last wait" '
   [ "$rc" -ne 0 ] && [ "$(grep -c limited "$T/limit.log")" = 3 ] && [ "$(jq -r ".\"01\" | .state + \" \" + .stage" "$E/stage.json")" = "failed build" ]
 '
@@ -591,7 +593,7 @@ setup; rm -f "$T/review-started" "$T/review-release"
 for _ in $(seq 100); do [ -e "$T/review-started" ] && break; sleep 0.1; done
 kill -TERM "$runner"; wait "$runner" || true
 run
-check "interrupted review resumes without rebuilding" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/cnt-feat-scope-gpt-6.1-sol)\" = 2 ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
+check "interrupted review resumes without rebuilding" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/cnt-feat-scope-claude-opus-5-5)\" = 2 ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
 
 echo "== Git killed after fast-forward"
 setup; rm -f "$T/main-checked"
@@ -715,7 +717,7 @@ echo "VERIFY_SKILL=$T/proj" >.factory.env; git add -A; git commit -qm rootskill
 FAKE=breakverify run; unset FAKE
 check "root skill: a branch that breaks verify.sh never reaches main" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \$(git -C $T/proj rev-list --count main) = 2 ]"
 
-M=gpt-6.1-sol O=claude-opus-5-5
+M=claude-opus-5-5
 CHECK_RULES="For each required finding in your report, say if it is fixed or if the fixer's reason holds. A defect that the fix made is a required finding. Any other new finding is optional."
 setup; CLAUDE_EARLY_RESULT=1 run
 check "a Claude agent resumed by a late background task is judged by its last result" '
@@ -738,7 +740,7 @@ check "clean lenses allow verification and landing" "[ $rc = 0 ] && [ \"\$(st 01
 
 check "each lens gets the specified skill and the full-set prompt" '
   (for pair in scope:code-review defects:thermo-nuclear-review quality:thermo-nuclear-code-quality-review performance:performance-optimization tests:principle-test-behavior-not-implementation; do
-    ref="$HOME/.agents/skills/${pair#*:}/SKILL.md"; [ "${pair%:*}" != quality ] || ref="$HOME/.claude/skills/${pair#*:}/SKILL.md"
+    ref="$HOME/.claude/skills/${pair#*:}/SKILL.md"
     grep -qFx "Use $ref to review git diff main...HEAD." "$T/prompt-feat-${pair%:*}" || exit 1
     grep -qF "Approved fixture" "$T/prompt-feat-${pair%:*}" || exit 1
   done) &&
@@ -768,15 +770,15 @@ check "one set session fixes the reports with findings and runs the proof, and o
 
 check "builds and fixes use Poteto workers with approved scope" '
   (for p in "$T/prompt-set-fix" "$T/prompt-01-build"; do
-    grep -qF "$HOME/.claude/skills/poteto-mode/worker.md" "$p" &&
-    grep -qF "$HOME/.claude/skills/poteto-mode/SKILL.md" "$p" &&
+    grep -qF "$HOME/.agents/skills/poteto-mode/worker.md" "$p" &&
+    grep -qF "$HOME/.agents/skills/poteto-mode/SKILL.md" "$p" &&
     grep -qF "Approved fixture" "$p" || exit 1
   done)
 '
 check "every builder session compacts at 200k tokens" '
   [ "$(sort -u "$T/compact.log")" = 200000 ] && ! grep "^codex " "$T/cli.log" | grep -vq "model_auto_compact_token_limit=200000"
 '
-check "fixes resume on the builder model by default" "[ \"\$(grep -c 'claude.*--model claude-opus-5-5 --effort medium.* --resume ' $T/cli.log)\" -ge 2 ]"
+check "fixes resume on the builder model by default" "[ \"\$(grep -c 'codex exec resume .* -m gpt-6.3-astra ' $T/cli.log)\" -ge 2 ]"
 
 setup; FIX_REPLY="Finding 1 is wrong: the spec allows it." RV="feat-scope/$M/1=FINDINGS" run
 check "the reason that a fixer gives for a finding it does not fix reaches the next round" '
@@ -823,21 +825,21 @@ check "15 lens rounds without agreement leave main and tickets untouched" '
 '
 
 setup
-mv "$HOME/.agents/skills/performance-optimization/SKILL.md" "$T/performance-skill"
+mv "$HOME/.claude/skills/performance-optimization/SKILL.md" "$T/performance-skill"
 run
 check "preflight reports the missing reviewer lens skill before any work starts" '
-  [ "$rc" -ne 0 ] && grep -q "lens skill.*performance-optimization.*codex" "$T/run.log" &&
+  [ "$rc" -ne 0 ] && grep -q "lens skill.*performance-optimization.*claude" "$T/run.log" &&
     [ ! -e "$E" ] && [ ! -e "$T/cli.log" ]
 '
-mv "$T/performance-skill" "$HOME/.agents/skills/performance-optimization/SKILL.md"
+mv "$T/performance-skill" "$HOME/.claude/skills/performance-optimization/SKILL.md"
 setup
-mv "$HOME/.agents/skills/principle-test-behavior-not-implementation/SKILL.md" "$T/tests-skill"
+mv "$HOME/.claude/skills/principle-test-behavior-not-implementation/SKILL.md" "$T/tests-skill"
 run
-check "preflight reports the missing tests lens skill, which only tickets run, before any work starts" '
-  [ "$rc" -ne 0 ] && grep -q "lens skill.*principle-test-behavior-not-implementation.*codex" "$T/run.log" &&
+check "preflight reports the missing tests lens skill before any work starts" '
+  [ "$rc" -ne 0 ] && grep -q "lens skill.*principle-test-behavior-not-implementation.*claude" "$T/run.log" &&
     [ ! -e "$E" ] && [ ! -e "$T/cli.log" ]
 '
-mv "$T/tests-skill" "$HOME/.agents/skills/principle-test-behavior-not-implementation/SKILL.md"
+mv "$T/tests-skill" "$HOME/.claude/skills/principle-test-behavior-not-implementation/SKILL.md"
 
 echo "== roles"
 setup; BUILDER=claude:builder-test:low REVIEWER=claude:reviewer-test:high DESIGN_REVIEWER=codex:design-test:medium JUDGE=codex:judge-test:high FAKE=conflict run
@@ -944,7 +946,7 @@ check "the proof worker tests before the judge receives the two-worker foregroun
   grep -qF "performance-optimization/SKILL.md" "$T/prompt-set-proof" &&
   grep -qFx "Read $HOME/.claude/skills/interrogate/SKILL.md and follow it. It uses $HOME/.claude/skills/arena/SKILL.md." "$T/prompt-set-interrogate" &&
   grep -qF "git diff main...HEAD" "$T/prompt-set-interrogate" &&
-  grep -qF "The command for one seat is: codex exec" "$T/prompt-set-interrogate" &&
+  grep -qF "The command for one seat is: claude -p --output-format stream-json --verbose --model claude-opus-5-5 --effort medium" "$T/prompt-set-interrogate" &&
   grep -qF "$E/logs/set-proof/*/interrogate.md" "$T/prompt-set-interrogate" &&
   grep -q "^claude .*--model claude-opus-5-5 --effort medium" "$T/cli.log" &&
   [ "$(tail -n 1 "$T/prompt-set-interrogate")" = "Change no file in this worktree. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS." ]
@@ -1022,11 +1024,11 @@ check "a clean verdict with no report leaves main unchanged" '
   [ "$(jq -r .set.reason "$E/stage.json")" = "interrogate did not write a report" ]
 '
 setup
-mv "$HOME/.claude/skills/poteto-mode/SKILL.md" "$T/fix-skill"
+mv "$HOME/.agents/skills/poteto-mode/SKILL.md" "$T/fix-skill"
 run
-mv "$T/fix-skill" "$HOME/.claude/skills/poteto-mode/SKILL.md"
+mv "$T/fix-skill" "$HOME/.agents/skills/poteto-mode/SKILL.md"
 check "preflight rejects a missing poteto-mode skill on the builder host" '
-  [ "$rc" -ne 0 ] && grep -q "missing poteto-mode skill for claude" "$T/run.log" && [ ! -e "$T/cli.log" ]
+  [ "$rc" -ne 0 ] && grep -q "missing poteto-mode skill for codex" "$T/run.log" && [ ! -e "$T/cli.log" ]
 '
 for skill in interrogate arena; do
   setup
@@ -1046,7 +1048,7 @@ check "a retried build keeps the log of the first attempt" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] && [ -f "$E/logs/01-build.log" ] && [ -f "$E/logs/01-build-2.log" ] &&
   [ "$(cat "$E/logs/01-build-2.md")" = ok ]
 '
-setup; CODEX_CHILD=1 INTERROGATE=findings run
+setup; BUILDER=claude:builder-test:medium REVIEWER=codex:reviewer-test:medium CODEX_CHILD=1 INTERROGATE=findings run
 lens_log="$E/logs/set-lenses/000001/r1-code-review"
 lens_id="$(sed -n "s/^session id: //p" "$lens_log.log")"
 check "a Codex agent gets a .sessions file with its rollout and its subagents, and no other session" '
@@ -1072,7 +1074,7 @@ check "retro with no issues skips correct and writes an empty report" '
   [ "$(jq -rs "map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "lenses:clean proof:passed retro:passed correct:skipped land:passed" ]
 '
 check "the retro prompt names the skill, every session of the set and the output file" '
-  grep -qF "$HOME/.claude/skills/retro/SKILL.md" "$T/prompt-set-retro" && grep -qF "$E/logs" "$T/prompt-set-retro" &&
+  grep -qF "$HOME/.agents/skills/retro/SKILL.md" "$T/prompt-set-retro" && grep -qF "$E/logs" "$T/prompt-set-retro" &&
   grep -qF "Write the issues that you present to $E/logs/set-retro/issues.json as JSON:" "$T/prompt-set-retro"
 '
 
@@ -1094,7 +1096,7 @@ check "the correct commit gets a lens check and a new proof with the report as i
   [ "$(jq -rs "map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "lenses:clean proof:passed retro:passed correct:passed lenses:clean proof:passed land:passed" ]
 '
 check "the correct prompt names the skill, the issues, the limits and the output file" '
-  grep -qF "$HOME/.claude/skills/correct/SKILL.md" "$T/prompt-set-correct" && grep -qF "maintain-verification-skill" "$T/prompt-set-correct" &&
+  grep -qF "$HOME/.agents/skills/correct/SKILL.md" "$T/prompt-set-correct" && grep -qF "maintain-verification-skill" "$T/prompt-set-correct" &&
   grep -qF "Write the outcome of each issue to $E/logs/set-correct/outcomes.json as JSON:" "$T/prompt-set-correct"
 '
 
@@ -1137,12 +1139,12 @@ check "a restart after correct passed runs neither retro nor correct again" '
 
 for skill in retro correct writing-for-agents; do
   setup
-  skill_file="$HOME/.claude/skills/$skill/SKILL.md"
+  skill_file="$HOME/.agents/skills/$skill/SKILL.md"
   mv "$skill_file" "$skill_file.disabled"
   run
   mv "$skill_file.disabled" "$skill_file"
   check "preflight rejects a missing $skill skill on the builder host" '
-    [ "$rc" -ne 0 ] && grep -q "missing $skill skill .*claude" "$T/run.log" && [ ! -e "$T/cli.log" ]
+    [ "$rc" -ne 0 ] && grep -q "missing $skill skill .*codex" "$T/run.log" && [ ! -e "$T/cli.log" ]
   '
 done
 
@@ -1150,7 +1152,7 @@ echo "== safe landing"
 setup; git config merge.ff only; FAKE=advance REQUIRE_MAIN=1 run
 check "main is merged before verification with merge.ff=only" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ -f $T/proj/main-change ]"
 setup; echo base >shared.txt; git add shared.txt; git commit -qm base; FAKE=conflict REQUIRE_MAIN=1 run
-check "merger resolves and commits a conflict before verification" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/proj/shared.txt)\" = main ] && grep -q 'claude.*--model claude-opus-5-5 --effort medium' $T/cli.log"
+check "merger resolves and commits a conflict before verification" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \"\$(cat $T/proj/shared.txt)\" = main ] && grep -q 'codex.*-m gpt-6.3-astra.*model_reasoning_effort=\"medium\"' $T/cli.log"
 setup; FAKE=verifyfail run
 check "failed verification leaves main and ticket untouched" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \"\$(jq -r '.set.stage' $E/stage.json)\" = proof ] && [ ! -f $E/halt ]"
 setup; FAKE=race run; unset FAKE

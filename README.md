@@ -129,8 +129,8 @@ Each role is `cli:model[:effort]`. To change a role, set its environment variabl
 
 | Role | Work | Default |
 | --- | --- | --- |
-| `BUILDER` | Builds, merge conflicts, proof, fixes after set reviews (with `poteto-mode`), `retro` and `correct` | `claude:claude-opus-5-5:medium` |
-| `REVIEWER` | Four set lenses and the interrogate seats | `codex:gpt-6.1-sol:medium` |
+| `BUILDER` | Builds, merge conflicts, proof, fixes after set reviews (with `poteto-mode`), `retro` and `correct` | `codex:gpt-6.3-astra:medium` |
+| `REVIEWER` | Four set lenses and the interrogate seats | `claude:claude-opus-5-5:medium` |
 | `DESIGN_REVIEWER` | The `thermo-nuclear-code-quality-review` lens | `claude:claude-opus-5-5:high` |
 | `JUDGE` | The interrogate parent (needs `interrogate` and `arena`) | `claude:claude-opus-5-5:medium` |
 

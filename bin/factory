@@ -9,19 +9,7 @@ fi
 #   factory run .scratch/<feature>      (run in the project's main checkout; a Syncthing copy of a Berry project runs on Berry)
 #   factory status .scratch/<feature>   exit 0: every ticket done; 1: a ticket or a set stage failed or is blocked, or the set is halted; 3: work remains
 #   factory retry .scratch/<feature> <id>|set...
-# Upstream skills own every agent instruction. This script only picks the skill, the worktree and what counts as done.
-# A built ticket merges without a review. After all tickets merge, the set lenses review the whole change in parallel,
-# and the set's builder session gets the reports with required findings and fixes them. The loop ends when a round has
-# no required finding. The first round reviews the whole change. A later round is a check: each lens with a required
-# finding checks its own findings and the fix, and looks for nothing else.
-# Each ticket's builder session builds it and resolves the conflicts of its merge. The set's builder session resolves a
-# conflict with main, makes every fix and runs the proof, so it keeps the context of the earlier rounds. Reviewers
-# start fresh.
-# The reviewer runs the set lenses and the interrogate seats; the design reviewer runs the code quality lens. The judge
-# runs interrogate.
-# After the final proof first passes, retro reviews every session of the set and correct fixes the issues in this
-# repository, once per landing. A commit by correct goes through the lenses and the final proof before the set lands.
-# factory/improvements.json reports the issues, the fixes and the issues not applied.
+# The five lenses and the proof reviewers start fresh. One builder owns the set.
 # Each role is cli:model[:effort].
 set -euo pipefail
 
@@ -34,9 +22,7 @@ JUDGE="${JUDGE:-claude:claude-opus-5-5:medium}"
 HEARTBEAT_SECS="${HEARTBEAT_SECS:-10}"
 # A verify skill command exits with this code when its environment is not ready. Its last output line is the reason.
 VERIFY_BLOCKED_EXIT=75
-MEM_MIN_KIB="${MEM_MIN_KIB:-2097152}"      # a new ticket waits while free memory is under 2 GiB, unless nothing runs
 MEM_POLL_SECS="${MEM_POLL_SECS:-5}"
-MEMINFO="${MEMINFO:-/proc/meminfo}"
 MAX_ROUNDS=15
 # A builder session compacts its context at 200k tokens, so up to 15 fix rounds fit.
 export CLAUDE_CODE_AUTO_COMPACT_WINDOW="${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-200000}"
@@ -48,11 +34,34 @@ LENS_SKILLS=(
   performance-optimization
   principle-test-behavior-not-implementation
 )
-# The extra prompt line of a lens skill.
-declare -A LENS_EXTRA=(
-  [principle-test-behavior-not-implementation]="Review the tests in the diff. No tautological test."
-  [performance-optimization]="Do not measure or optimise. Check the diff against the patterns that the skill lists."
-)
+declare -A TEMPLATES=()
+load_prompts() {
+  local root name
+  root="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../prompts"
+  for name in scope builder build fix repeated merge lens review delta recheck performance tests proof judge seat-codex seat-claude retro correct resume intent; do
+    [ -s "$root/$name.md" ] || die "missing prompt $root/$name.md"
+    TEMPLATES[$name]="$(<"$root/$name.md")"
+  done
+}
+
+# Consume the template once. A value can contain shell syntax or another placeholder.
+render() {
+  local name=$1 rest=${TEMPLATES[$1]} key token output=""
+  shift
+  local -A values=([set]="$SET" [logs]="$EVIDENCE/logs" [scope]="${SCOPE:-}" [verification]="$VERIFY_SKILL" [verify]="$VERIFY")
+  while [ "$#" -gt 0 ]; do values[$1]=$2; shift 2; done
+  while [[ "$rest" =~ \{\{([a-z_]+)\}\} ]]; do
+    token=${BASH_REMATCH[0]}; key=${BASH_REMATCH[1]}
+    [[ -v values[$key] ]] || die "unknown field $token in $name.md"
+    output+="${rest%%"$token"*}${values[$key]}"
+    rest=${rest#*"$token"}
+  done
+  printf '%s\n' "$output$rest"
+}
+
+builder_prompt() {
+  render builder worker "${FIX_SKILL%/*}/worker.md" poteto "$FIX_SKILL" worktree "$1" branch "$2" task "$3"
+}
 # Non-interactive shells on Berry lack the agent CLIs and Node. Appended, so earlier entries win.
 export PATH="$PATH:/home/berry/.local/bin:/home/berry/.nvm/versions/node/v26.5.0/bin"
 # Berry has no git identity configured; there, agents and landings commit as the identity Berry's history already uses.
@@ -65,7 +74,7 @@ fi
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 # process_start PID: the start time of a live, non-zombie process, or nothing. Only compared for equality.
 process_start() { ps -o stat=,lstart= -p "$1" 2>/dev/null | awk '$1 !~ /^Z/ { $1 = ""; print }'; }
-log() { echo "$(TZ=Australia/Brisbane date '+%H:%M AEST') [$FEATURE] $*"; }
+log() { echo "$(TZ=Australia/Melbourne date '+%H:%M %Z') [$FEATURE] $*"; }
 die() { echo "factory: $*" >&2; exit 1; }
 
 # ---- ticket files (the source of truth for titles, blockers and status) ----
@@ -89,7 +98,7 @@ run_state() { # STATUS: whether this run is running or stopped
       backend_commit: (if $backend == "" then null else $backend end)}' | atomic "$EVIDENCE/run.json"
 }
 # ticket_state ID STATE STAGE ROUND REASON LOG: rewrite that ticket's entry in the stage snapshot.
-# Tickets run in parallel, so every snapshot update takes the evidence lock.
+# Snapshot updates share the evidence lock.
 ticket_state() { ( flock 9 && ticket_state_locked "$@" ) 9>"$EVIDENCE/evidence.lock"; }
 ticket_state_locked() {
   local cur='{}' out; [ -f "$EVIDENCE/stage.json" ] && cur="$(cat "$EVIDENCE/stage.json")"
@@ -222,8 +231,7 @@ codex_sessions() {
 # parallel job does not hit the same limit.
 LIMIT_MARGIN_SECS="${LIMIT_MARGIN_SECS:-120}"
 LIMIT_MAX_WAITS="${LIMIT_MAX_WAITS:-3}"   # per agent call, so a limit that does not reset cannot loop forever
-LIMIT_RESUME="The usage limit has reset. Continue the task from where you stopped."
-aest() { TZ=Australia/Brisbane date -d "@$1" '+%a %H:%M AEST' 2>/dev/null || TZ=Australia/Brisbane date -r "$1" '+%a %H:%M AEST'; }
+melbourne_time() { TZ=Australia/Melbourne date -d "@$1" '+%a %H:%M %Z' 2>/dev/null || TZ=Australia/Melbourne date -r "$1" '+%a %H:%M %Z'; }
 # limit_reset LOG FROM: the reset time, when the attempt that starts at line FROM of LOG stopped on the usage limit.
 # The last rate_limit_event of the attempt is rejected, and the attempt has no successful result.
 limit_reset() {
@@ -273,7 +281,7 @@ agent() {
         [ -n "$reset" ] && [ "$waits" -lt "$LIMIT_MAX_WAITS" ] || break
         waits=$((waits + 1))
         limit_note "$reset" || break
-        log "an agent hit the Claude usage limit; it resumes after $(aest "$reset") (log: $3.log)"
+        log "an agent hit the Claude usage limit; it resumes after $(melbourne_time "$reset") (log: $3.log)"
         # Resume the session that stopped. Without one, the attempt starts again with the same prompt.
         sid="$(tail -n +"$from" "$3.log" | jq -Rrn '[inputs | fromjson? | objects | .session_id // empty] | last // empty' 2>/dev/null)"
         if [ -n "$sid" ]; then session=$sid; argv=("${base[@]}" --resume "$sid"); input=$LIMIT_RESUME; fi
@@ -293,6 +301,7 @@ agent() {
       fi
       codex_sessions "$3.log" "$3.sessions" "$3.sessions" || true ;;
   esac
+  if [ "$rc" -eq 0 ] && [ -n "${4:-}" ] && [ -z "$session" ]; then echo "missing builder session id" >>"$3.log"; return 1; fi
   if [ "$rc" -eq 0 ] && [ -n "${4:-}" ] && [ -n "$session" ] && [ ! -s "$4" ]; then printf '%s\n' "$session" | atomic "$4"; fi
   return "$rc"
 }
@@ -310,39 +319,17 @@ settled() {
   [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$1" "$2" "the check left uncommitted or untracked files in $wt" "$logp" "$4"; return 1; }
 }
 
-# skill_ref ROLE NAME: Claude needs the path to the installed skill file.
-skill_ref() {
-  if [ "${1%%:*}" = claude ]; then
-    echo "the skill at $HOME/.claude/skills/$2/SKILL.md"
-  else
-    echo "the $2 skill"
-  fi
-}
 
-WRITING_TESTS="Run only the tests that you add or change. The full test suite runs in a later stage."
-# The reviewer labels each finding, as in Google's review practice. Only a required finding starts a fix; optional
-# findings stay in the report.
-LENS_VERDICT="Change no file. Keep the report short and precise: for each finding give the file and line, the defect and its effect, with no summary of the change. Approve a change that meets its spec and improves the code, even if it is not perfect. When a finding is one case of a wider defect in the change, name the wider defect. Label each finding required or optional: a required finding must change before merge. End your final message with exactly one line: VERDICT: FINDINGS if a finding is required, VERDICT: NITS if every finding is optional, or VERDICT: CLEAN."
-
-# write_step ID STAGE TASK [ROUND] [LOG]: run the builder session of ID (a ticket or set), to build or to fix a round,
+# write_step ID STAGE TASK [ROUND] [LOG]: run the builder session for the whole set, to build or to fix a round,
 # and check its worktree. STEP_LOG is the log prefix that it used.
 write_step() {
-  local id=$1 stage=$2 round=${4:-0} logp="$EVIDENCE/logs/$1-$2" before test_scope="" fix_skill="" fix_report="" who=builder
+  local id=$1 stage=$2 round=${4:-0} logp="$EVIDENCE/logs/$1-$2" before prompt who=builder
   [ "$round" -eq 0 ] || { logp+="-r$round-fix"; who=fixer; }
   logp="$(fresh_log "${5:-$logp}")"; STEP_LOG=$logp
-  if [ "$stage" = build ] || [ "$round" -gt 0 ]; then test_scope=$'\n'"$WRITING_TESTS"; fi
   before="$(git -C "$WORK/$id" rev-parse HEAD)"
-  # A fix works in poteto mode: fix the root cause, attack a premise that failed twice, prove that it works.
-  # The next round's reviewers read the final message, so it stays short.
-  if [ "$round" -ne 0 ]; then
-    fix_skill="Read $FIX_SKILL and follow it."$'\n'
-    fix_report=$'\n'"Keep your final message short: one line for each finding, on what you changed or why the finding is wrong."
-  fi
   local rc=0 last
-  agent "$BUILDER" "$WORK/$id" "$logp" "$EVIDENCE/sessions/$id" <<PROMPT || rc=$?
-$fix_skill$3
-Work only in this worktree, on branch $(branch_of "$id"). Commit your work and make $VERIFY check pass. Do not push, touch main or other worktrees, or edit a ticket's Status line.$test_scope$fix_report
-PROMPT
+  [ -n "$3" ] && prompt="$(builder_prompt "$WORK/$id" "$(branch_of "$id")" "$3")" || return 1
+  agent "$BUILDER" "$WORK/$id" "$logp" "$EVIDENCE/sessions/set" <<<"$prompt" || rc=$?
   last="$(tail -n 1 "$logp.md" 2>/dev/null || true)"
   if [[ "$last" == "BLOCKED: "?* ]]; then block "$id" "$stage" "${last#BLOCKED: }" "$logp.md" "$round"; return 1; fi
   [ "$rc" -eq 0 ] || { fail "$id" "$stage" "$who exited non-zero" "$logp.log" "$round"; return 1; }
@@ -379,7 +366,7 @@ build() {
     mark_passed "$id" build && stage_end "$id" build; return
   fi
   stage_start "$id" build || return 1
-  write_step "$id" build "Use $(skill_ref "$BUILDER" tdd) to build the ticket $(rel_file "$id"). The spec is $SET/spec.md. The agreed seams are in the spec's testing decisions. Ask no question." || return 1
+  write_step "$id" build "$(render build tdd "$TDD_SKILL" ticket "$(rel_file "$id")")" || return 1
   [ "$(commits_ahead "$id")" -gt 0 ] || { fail "$id" build "no commits on $br" "$STEP_LOG.log"; return 1; }
   mark_passed "$id" build && stage_end "$id" build || return 1
 }
@@ -503,16 +490,6 @@ read_step() {
   return "$rc"
 }
 
-# check_task PREFIX BASE SPECS: the task of a check round. A reviewer that looks for new defects in every round finds
-# some in most rounds, so the rounds do not end. As in human review, a lens looks for defects once; after that it
-# checks its own required findings and the fix. PREFIX is the report prefix of the round before, %LENS% is the lens,
-# and BASE is the commit that the round reviewed, when this run knows it.
-check_task() {
-  local fix="${1%/*}/fix.md"
-  [[ "$1" == */set-lenses/* ]] || fix="$1-fix.md"
-  echo "to check a fix. Do not review the whole change again. Your last report is $1-%LENS%.md.${2:+ The fix is git diff $2..HEAD.}$([ ! -s "$fix" ] || echo " The fixer's answer is $fix.") For each required finding in your report, say if it is fixed or if the fixer's reason holds. A defect that the fix made is a required finding. Any other new finding is optional. $3"
-}
-
 # open_lenses PREFIX SKILLS...: set LENS_OPEN to the lenses with a required finding in the round at PREFIX, so a retry
 # continues with a check. A round with a missing or invalid report, or with a report of a lens that is not in SKILLS,
 # leaves LENS_OPEN empty, and every lens reviews the whole change.
@@ -529,15 +506,6 @@ open_lenses() {
     if [ "$rc" -eq 1 ] || [[ " $* " != *" $lens "* ]]; then LENS_OPEN=(); return; fi
     LENS_OPEN+=("$lens")
   done
-}
-
-# earlier_rounds ID EARLIER: a builder session already holds the earlier rounds. Only a new session gets their reports.
-earlier_rounds() { [ -s "$EVIDENCE/sessions/$1" ] || echo " Earlier rounds: ${2:-none}."; }
-
-# fix_task ID FINDINGS SPECS EARLIER: the fix task for one round. The fixer answers a wrong finding with a reason, as
-# an author does in review; its final message is in the fix report, which the next round gets.
-fix_task() {
-  echo "Fix every required finding in $2. Where a finding names a wider defect, fix every case of it in the change. If a finding is wrong, change nothing for it and give the reason in your final message. $3$(earlier_rounds "$1" "$4") A finding that came back was not fixed at its cause: fix the cause."
 }
 
 # ---- integration branch ----
@@ -569,7 +537,7 @@ undo_merge() {
   git -C "$wt" reset -q --hard "$1" 6>&- 7>&- 8>&- && git -C "$wt" clean -fdq 6>&- 7>&- 8>&-
 }
 
-# merge_in ID STAGE SOURCE: merge SOURCE into the integration branch. The builder session of ID resolves a conflict.
+# merge_in ID STAGE SOURCE: merge SOURCE into the integration branch. The set builder resolves a conflict.
 # The fast check must pass on the result, or the branch goes back to where it was. ID is the ticket or set that fails.
 merge_in() {
   local id=$1 stage=$2 src=$3 wt="$WORK/set" logp before
@@ -580,12 +548,9 @@ merge_in() {
       if [ -z "$(git -C "$wt" diff --name-only --diff-filter=U)" ]; then
         undo_merge "$before"; fail "$id" "$stage" "cannot merge $src" "$logp-git.log"; return 1
       fi
-      agent "$BUILDER" "$wt" "$logp" "$EVIDENCE/sessions/$id" <<PROMPT || { undo_merge "$before"; fail "$id" "$stage" "builder exited non-zero" "$logp.log"; return 1; }
-Resolve the merge conflicts of $src into $INTEGRATION, preserving both sides' behaviour. The spec is $SET/spec.md and the tickets are in $SET/issues.
-Work in this worktree on branch $INTEGRATION. Commit the merge and make $VERIFY check pass.
-Run only the tests for the files that had conflicts. The full test suite runs in a later stage.
-Do not push, touch main or other worktrees, or edit a ticket's Status line.
-PROMPT
+      local task prompt
+      task="$(render merge source "$src" branch "$INTEGRATION")" && prompt="$(builder_prompt "$wt" "$INTEGRATION" "$task")" || return 1
+      agent "$BUILDER" "$wt" "$logp" "$EVIDENCE/sessions/set" <<<"$prompt" || { undo_merge "$before"; fail "$id" "$stage" "builder exited non-zero" "$logp.log"; return 1; }
     fi
   fi
   [ ! -e "$(git -C "$wt" rev-parse --path-format=absolute --git-path MERGE_HEAD)" ] \
@@ -628,8 +593,6 @@ lens_role() {
 }
 
 # lens_round ID STAGE ROUND LOG_PREFIX TASK SKILL...: one read-only reviewer for each SKILL, in parallel, in the
-# worktree of ID (a ticket or set). Each writes LOG_PREFIX-SKILL.log and .md. Its prompt is "Use <skill> TASK",
-# then the skill's line in LENS_EXTRA, if any, then the read-only line.
 # An entire round reads the same worktree. Collect all exits before checking its state or parsing verdicts.
 # Sets LENS_FINDINGS to the reports with findings and LENS_OPEN to their lenses.
 lens_round() {
@@ -642,9 +605,17 @@ lens_round() {
   for skill in "$@"; do
     logp="$prefix-$skill"
     role="$(lens_role "$skill")"
-    prompt="Use $(skill_ref "$role" "$skill") ${task//%LENS%/$skill}"
-    [ -z "${LENS_EXTRA[$skill]:-}" ] || prompt+=$'\n'"${LENS_EXTRA[$skill]}"
-    agent "$role" "$wt" "$logp" <<<"$prompt"$'\n'"$LENS_VERDICT" &
+    local focus="" skill_file review="$task"
+    skill_file="$(installed_skill_file "${role%%:*}" "$skill")" || return 1
+    case "$skill" in
+      performance-optimization) focus="${TEMPLATES[performance]}" ;;
+      principle-test-behavior-not-implementation) focus="${TEMPLATES[tests]}" ;;
+    esac
+    if [ "$task" = recheck ]; then
+      review="$(render recheck previous "$prior-$skill.md" reply "${prior%/*}/fix.md" base "${reviewed:-main}")" || return 1
+    fi
+    prompt="$(render lens skill "$skill_file" task "$review" focus "$focus" scope "$SCOPE$(correct_intent)")" || return 1
+    agent "$role" "$wt" "$logp" <<<"$prompt" &
     pids+=("$!")
     logs+=("$logp")
   done
@@ -687,9 +658,25 @@ report_dir() {
   done
 }
 
+# Compare reports literally. Reviewers also check for the same cause described in different words.
+fix_prompt() {
+  local findings=$1 current old pattern repeat=""
+  shift
+  for current in "$@"; do
+    pattern=${current##*/}
+    if [[ "$pattern" =~ ^r[0-9]+-(.*)$ ]]; then pattern="r*-${BASH_REMATCH[1]}"; fi
+    for old in "${current%/*/*}"/*/$pattern; do
+      [ -f "$old" ] && [ "$old" != "$current" ] && cmp -s "$current" "$old" || continue
+      repeat="$(render repeated previous "$old")" || return 1
+      break 2
+    done
+  done
+  render fix findings "$findings" repeat "$repeat"
+}
+
 set_lenses() {
   local attempt round rc findings="" logs_dir="" report earlier="" reviewed="" task passed
-  local specs="The spec is $SET/spec.md and the tickets are in $SET/issues.$(correct_intent)"
+  local prior=""
   local LENS_FINDINGS=() LENS_OPEN=()
   marker_passed set lenses && return 0
   # A retry keeps the earlier reports with findings and the fix reports.
@@ -701,7 +688,7 @@ set_lenses() {
     done
     [ ! -s "$logs_dir/fix.md" ] || earlier="${earlier:+$earlier, }$logs_dir/fix.md"
   done
-  [ ! -d "$logs_dir" ] || open_lenses "$logs_dir/r$((10#${logs_dir##*/}))" "${LENS_SKILLS[@]}"
+  [ ! -d "$logs_dir" ] || [ "$(cat "$logs_dir/scope" 2>/dev/null)" != "$APPROVED" ] || open_lenses "$logs_dir/r$((10#${logs_dir##*/}))" "${LENS_SKILLS[@]}"
   for ((attempt = 1; attempt <= MAX_ROUNDS; attempt++)); do
     if [ "${#LENS_OPEN[@]}" -eq 0 ]; then
       LENS_OPEN=("${LENS_SKILLS[@]}")
@@ -710,16 +697,18 @@ set_lenses() {
       passed="$(cat "$EVIDENCE/markers/set-lenses" 2>/dev/null)" || passed=""
       if [ -n "$passed" ] && git -C "$WORK/set" merge-base --is-ancestor "$passed" HEAD 2>/dev/null \
         && git -C "$WORK/set" merge-base --is-ancestor "$MERGED_MAIN" "$passed"; then
-        task="to review git diff $passed..HEAD. The review of the change up to $passed passed: do not review it again. A defect in this diff, or one that it makes, is a required finding. Any other new finding is optional. $specs Earlier rounds: ${earlier:-none}."
+        task="$(render delta passed "$passed" earlier "${earlier:-none}")" || return 1
       else
-        task="to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. $specs Earlier rounds: ${earlier:-none}."
+        task="$(render review earlier "${earlier:-none}")" || return 1
       fi
     else
-      task="$(check_task "$logs_dir/r$((10#${logs_dir##*/}))" "$reviewed" "$specs")"
+      task=recheck
+      prior="$logs_dir/r$((10#${logs_dir##*/}))"
     fi
     # Each round gets a new directory, including after retries and changes to HEAD. The number also skips the
     # rulings that an older factory landed with the ticket set.
     logs_dir="$(report_dir set-lenses rulings)" || return 1
+    printf '%s\n' "$APPROVED" >"$logs_dir/scope" || return 1
     # The folder number counts every lens round of the set, across proofs and restarts.
     round=$((10#${logs_dir##*/}))
     stage_start set lenses "$round" \
@@ -736,7 +725,7 @@ set_lenses() {
     fi
     reviewed="$(git -C "$WORK/set" rev-parse HEAD)" || return 1
     stage_start set fix "$round" || return 1
-    write_step set fix "$(fix_task set "$findings" "$specs" "$earlier")" "$round" "$logs_dir/fix" || return 1
+    write_step set fix "$(fix_prompt "$findings" "${LENS_FINDINGS[@]}")" "$round" "$logs_dir/fix" || return 1
     stage_end set fix passed "$round" || return 1
     earlier="${earlier:+$earlier, }$findings"
     [ ! -s "$logs_dir/fix.md" ] || earlier="$earlier, $logs_dir/fix.md"
@@ -758,14 +747,16 @@ clean_proof_seats() {
 
 # Return 2 when a proof commit needs a new lens round.
 set_proof() {
-  local round=$1 dir seats report earlier="" file rc=0 seat_command seat_instructions argv=()
+  local round=$1 dir seats report rc=0 seat_command seat_instructions prompt argv=()
   marker_passed set proof && return 0
   stage_start set proof || return 1
   clean_proof_seats || { fail set proof "cannot remove earlier interrogate seat worktrees"; return 1; }
 
   if ! marker_passed set verify; then
-    write_step set proof "Prove the ticket set on a real instance with the verify skill at $VERIFY_SKILL/SKILL.md, run from this worktree. Run $VERIFY test one time, in full. If anything fails, fix it, then prove it again. The spec is $SET/spec.md and the tickets are in $SET/issues. Do not deploy, release or push.${BACKEND_COMMIT:+ The verify skill gets the backend commit $BACKEND_COMMIT in BACKEND_COMMIT.}
-If a verify skill command exits with code $VERIFY_BLOCKED_EXIT, its environment is not ready and no code change can help: stop, change nothing for it, and end your final message with exactly one line: BLOCKED: <the last line that the command printed>." || return 1
+    write_step set proof "$(render proof performance "$PERFORMANCE_SKILL" backend "${BACKEND_COMMIT:-none}" blocked "$VERIFY_BLOCKED_EXIT")" || return 1
+    if ! tail -n 1 "$STEP_LOG.md" | grep -Eq '^PERFORMANCE: (measured|unaffected) [^[:space:]]'; then
+      fail set proof "missing performance evidence or applicability decision" "$STEP_LOG.md"; return 1
+    fi
     mark_passed set verify || return 1
     if ! marker_passed set lenses; then
       stage_end set proof changed || return 1
@@ -780,18 +771,9 @@ If a verify skill command exits with code $VERIFY_BLOCKED_EXIT, its environment 
   report="$dir/report.md"
   agent_command "$REVIEWER" argv || return 1
   printf -v seat_command '%q ' "${argv[@]}"
-  case "${REVIEWER%%:*}" in
-    codex) seat_instructions="The command for one seat is: ${seat_command}-C <seat worktree> -o <seat report> - < <seat prompt> > <seat log> 2>&1" ;;
-    claude) seat_instructions="Run each command from its seat worktree. The command for one seat is: ${seat_command}< <seat prompt> > <seat log>" ;;
-  esac
-  read_step set proof "$JUDGE" "$dir/judge" 0 <<PROMPT || rc=$?
-Read $INTERROGATE_SKILL and follow it. It uses $ARENA_SKILL.
-Scope: git diff main...HEAD. Intent: the spec $SET/spec.md and the tickets in $SET/issues.$(correct_intent) Ask no question.
-Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them. $seat_instructions
-Put each seat's worktree under $seats, and its prompt, log and report under $dir/seats. Write the output to $report.
-VERDICT: CLEAN means that you keep no finding.
-Change no file in this worktree. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS.
-PROMPT
+  seat_instructions="$(render "seat-${REVIEWER%%:*}" command "$seat_command")" || return 1
+  prompt="$(render judge interrogate "$INTERROGATE_SKILL" arena "$ARENA_SKILL" command "$seat_instructions" seats "$seats" dir "$dir" report "$report" scope "$SCOPE$(correct_intent)")" || return 1
+  read_step set proof "$JUDGE" "$dir/judge" 0 <<<"$prompt" || rc=$?
   local seat_log
   for seat_log in "$dir/seats/"*; do
     [ -f "$seat_log" ] && [ "${seat_log%.sessions}" = "$seat_log" ] || continue
@@ -814,13 +796,9 @@ PROMPT
     fail set proof "findings remain after $MAX_ROUNDS proofs" "$report"
     return 1
   fi
-  for file in "$EVIDENCE/logs/set-proof/"*/interrogate.md; do
-    [ -f "$file" ] && [ "$file" != "$report" ] || continue
-    earlier="${earlier:+$earlier, }$file"
-  done
   stage_start set fix "$round" || return 1
   rc=0
-  write_step set fix "Fix every finding in the Findings section of $report. The tickets are in $SET/issues and the spec is $SET/spec.md.$(earlier_rounds set "$earlier") A finding that came back was not fixed at its cause: fix the cause." "$round" "$dir/fix" || rc=$?
+  write_step set fix "$(fix_prompt "$report" "$report")" "$round" "$dir/fix" || rc=$?
   clean_proof_seats || { fail set fix "cannot remove interrogate seat worktrees" "$report" "$round"; return 1; }
   [ "$rc" -eq 0 ] && stage_end set fix passed "$round" && return 2
   return 1
@@ -838,7 +816,7 @@ ran_once() { [ -f "$EVIDENCE/markers/set-$1" ]; }
 # against the spec reports them as out of scope.
 correct_intent() {
   ran_once correct && jq -e '.fixes | length > 0' "$EVIDENCE/improvements.json" >/dev/null 2>&1 || return 0
-  echo " The commits named under fixes in $EVIDENCE/improvements.json come from the correct stage, which fixed repeated mistakes of this run: their intent is in that report."
+  printf '\n'; render intent report "$EVIDENCE/improvements.json"
 }
 
 # A JSON id, summary or reason is one line of 1 to 120 characters.
@@ -850,7 +828,10 @@ issues_error() {
   jq -rs --argjson cats "$RETRO_CATEGORIES" "$JQ_LINE"'
     if length != 1 or (.[0] | type) != "object" then "the file is not one JSON object" else .[0] |
     if (.issues | type) != "array" then "issues is not a list"
+    elif (.verification as $v | ["current","targeted","full"] | index($v) == null) then "missing verification assessment"
     elif any(.issues[]; type != "object") then "an issue is not an object"
+    elif any(.issues[]; .owner as $o | ["project","verification","factory","shared-skills","upstream"] | index($o) == null) then "an issue has an unknown owner"
+    elif ((.verification != "current") != any(.issues[]; .owner == "verification")) then "verification assessment disagrees with the issues"
     elif any(.issues[]; .id | line | not) then "an issue id is not one line of 1 to 120 characters"
     elif ([.issues[].id] | length) != ([.issues[].id] | unique | length) then "two issues have the same id"
     elif any(.issues[]; .category as $c | $cats | any(. == $c) | not) then "an issue has an unknown category"
@@ -866,6 +847,8 @@ outcomes_error() {
     if (.fixes | type) != "array" or (.not_applied | type) != "array" then "fixes and not_applied are not both lists"
     elif any(.fixes[], .not_applied[]; type != "object" or (.issues | type) != "array" or (.issues | length) == 0) then "an entry names no issue"
     elif ([.fixes[].issues[], .not_applied[].issues[]] | sort) != ([$issues[0].issues[].id] | sort) then "an issue is not in exactly one entry"
+    elif any(.fixes[].issues[]; . as $id | any($issues[0].issues[]; .id == $id and .owner != "project" and .owner != "verification")) then "a local fix claims an external issue"
+    elif any(.not_applied[].issues[]; . as $id | any($issues[0].issues[]; .id == $id and .owner == "verification")) then "verification drift remains unresolved"
     elif any(.fixes[]; .level as $l | $levels | any(. == $l) | not) then "a fix has an unknown level"
     elif any(.fixes[]; .summary | line | not) then "a fix summary is not one line of 1 to 120 characters"
     elif any(.not_applied[]; .reason | line | not) then "a not-applied reason is not one line of 1 to 120 characters"
@@ -881,15 +864,14 @@ set_retro() {
   out="$dir/issues.json"; rm -f "$out"
   logp="$(fresh_log "$dir/retro")"
   head="$(git -C "$wt" rev-parse HEAD)" && ref="$(git -C "$wt" symbolic-ref -q HEAD)" || return 1
-  agent "$BUILDER" "$wt" "$logp" <<PROMPT || { fail set retro "retro exited non-zero" "$logp.log"; return 1; }
-Read $RETRO_SKILL and follow it. The session to review is this factory run of the ticket set $SET, with every earlier run of it. Its sessions are the agent logs under $EVIDENCE/logs: each .log file is a full transcript, and each .sessions file lists Codex rollout files of more sessions. The rest of $EVIDENCE is evidence too: timeline.jsonl, the lens reports, the fix replies and the interrogate reports. The spec is $SET/spec.md and the tickets are in $SET/issues. Ask no question.
-Change no file in this worktree. Write the issues that you present to $out as JSON: {"issues": [{"id": "R1", "category": "<one of: Navigation, Automated checks, Coding standards, Global AGENTS.md, Tool economy, No-ops, Information access>", "summary": "<one line, at most 120 characters>"}]}. If you find no issue, write {"issues": []}.
-PROMPT
+  local prompt
+  prompt="$(render retro retro "$RETRO_SKILL" evidence "$EVIDENCE" out "$out" categories "$RETRO_CATEGORIES")" || return 1
+  agent "$BUILDER" "$wt" "$logp" <<<"$prompt" || { fail set retro "retro exited non-zero" "$logp.log"; return 1; }
   worktree_unchanged "$wt" "$head" "$ref" || { fail set retro "retro changed HEAD or the worktree" "$logp.log"; return 1; }
   [ -f "$out" ] || { fail set retro "retro did not write $out" "$logp.log"; return 1; }
   err="$(issues_error "$out")"
   [ -z "$err" ] || { fail set retro "$err in $out" "$out"; return 1; }
-  jq '{issues: .issues, fixes: [], not_applied: []}' "$out" | atomic "$EVIDENCE/improvements.json" || return 1
+  jq '{verification, issues, fixes: [], not_applied: []}' "$out" | atomic "$EVIDENCE/improvements.json" || return 1
   mark_passed set retro && stage_end set retro
 }
 
@@ -919,19 +901,16 @@ set_correct() {
   local commits err
   ran_once correct && return 0
   stage_start set correct || return 1
-  if jq -e '.issues | length == 0' "$issues" >/dev/null; then
+  if jq -e 'all(.issues[]; .owner != "project" and .owner != "verification")' "$issues" >/dev/null; then
     mark_passed set correct && stage_end set correct skipped; return
   fi
   mkdir -p "$dir" || return 1
   out="$dir/outcomes.json"; rm -f "$out"
   logp="$(fresh_log "$dir/correct")"
   before="$(git -C "$wt" rev-parse HEAD)" && printf '%s\n' "$before" | atomic "$(correct_before)" || return 1
-  # A fresh session: correct needs a view of the whole repository, not the context of the set's fixes.
-  agent "$BUILDER" "$wt" "$logp" <<PROMPT || { undo_correct "$before"; fail set correct "correct exited non-zero" "$logp.log"; return 1; }
-Read $CORRECT_SKILL and follow it. The mistake classes are the issues in $issues: a retro of this factory run found them. Act only on issues in this repository, and list the others as not applied. Add no exception that needs a human's approval: list that issue as not applied, with the reason. The spec is $SET/spec.md and the tickets are in $SET/issues. Ask no question.
-Work only in this worktree, on branch $INTEGRATION. Make one commit for each class that you fix, and make $VERIFY check pass. Do not push, touch main or other worktrees, or edit a ticket's Status line.
-Write the outcome of each issue to $out as JSON: {"fixes": [{"issues": ["R1"], "level": "<architecture, types, lint, test or docs>", "summary": "<one line, at most 120 characters>", "commit": "<full commit hash>"}], "not_applied": [{"issues": ["R2"], "reason": "<one line, at most 120 characters>"}]}. Put each issue in exactly one entry.
-PROMPT
+  local prompt
+  prompt="$(render correct correct "$CORRECT_SKILL" issues "$issues" maintenance "$MAINTENANCE_SKILL" branch "$INTEGRATION" out "$out" levels "$CORRECT_LEVELS")" || return 1
+  agent "$BUILDER" "$wt" "$logp" "$EVIDENCE/sessions/set" <<<"$prompt" || { undo_correct "$before"; fail set correct "correct exited non-zero" "$logp.log"; return 1; }
   settled set correct "$logp" 0 || { undo_correct "$before"; return 1; }
   git -C "$wt" merge-base --is-ancestor "$before" HEAD \
     || { undo_correct "$before"; fail set correct "correct rewrote the history of $INTEGRATION" "$logp.log"; return 1; }
@@ -939,7 +918,7 @@ PROMPT
   commits="$(git -C "$wt" rev-list "$before..HEAD" | jq -Rsc 'split("\n") | map(select(. != ""))')" || return 1
   err="$(outcomes_error "$out" "$issues" "$commits")"
   [ -z "$err" ] || { undo_correct "$before"; fail set correct "$err in $out" "$out"; return 1; }
-  jq -n --slurpfile i "$issues" --slurpfile o "$out" '{issues: $i[0].issues, fixes: $o[0].fixes, not_applied: $o[0].not_applied}' \
+  jq -n --slurpfile i "$issues" --slurpfile o "$out" '{verification: $i[0].verification, issues: $i[0].issues, fixes: $o[0].fixes, not_applied: $o[0].not_applied}' \
     | atomic "$EVIDENCE/improvements.json" || return 1
   mark_passed set correct && rm -f "$(correct_before)" && stage_end set correct || return 1
   [ "$(git -C "$wt" rev-parse HEAD)" = "$before" ] || return 2
@@ -955,6 +934,9 @@ set_land() {
     [ "$(git -C "$MAIN" symbolic-ref --quiet --short HEAD)" = main ] \
       || { fail set land "main is no longer checked out"; exit 1; }
     [ "$(git -C "$MAIN" rev-parse main)" = "$MERGED_MAIN" ] || exit 2
+    [ "$(git -C "$MAIN" rev-parse "$INTEGRATION:$SET/scope.md")" = "$APPROVED" ] &&
+      git -C "$MAIN" diff --quiet "$MERGED_MAIN" "$INTEGRATION" -- "$SET/approved-scope" &&
+      [ "$(scope_hash)" = "$APPROVED" ] || { fail set land "approved scope changed during the run"; exit 1; }
     [ ! -f "$EVIDENCE/halt" ] || { fail set land "ticket set is halted"; exit 1; }
     printf '%s\n' "$@" | atomic "$LANDING" || { fail set land "cannot record landing"; exit 1; }
     git -C "$MAIN" merge -q --ff-only "$INTEGRATION" >"$logp-git.log" 2>&1 6>&- 7>&- 8>&- \
@@ -1080,6 +1062,32 @@ installed_skill_file() {
   return 1
 }
 
+scope_hash() {
+  local file="$SETDIR/scope.md"
+  [ -f "$file" ] && [ ! -L "$file" ] && grep -q '[^[:space:]]' "$file" || die "missing scope.md in $SET"
+  [ "$(wc -c <"$file")" -le 2000 ] && [ "$(awk 'END{print NR}' "$file")" -le 24 ] || die "scope.md exceeds 24 lines or 2000 bytes"
+  git hash-object "$file"
+}
+
+cmd_approve() {
+  [ "$#" -eq 1 ] || die "usage: factory approve <ticket-set>"
+  load_set "$1"
+  local digest
+  digest="$(scope_hash)" || exit 1
+  printf '%s\n' "$digest" | atomic "$SETDIR/approved-scope" || die "could not record approval"
+}
+
+cmd_followups() {
+  local root=${1:-$(host_dir)} file
+  [ -d "$root" ] || die "missing project root $root"
+  find "$root" -type d \( -name .git -o -name node_modules -o -name .worktrees \) -prune -o \
+    -type f -path '*/.scratch/*/factory/improvements.json' -print0 |
+  while IFS= read -r -d '' file; do
+    jq -r --arg source "${file%/factory/*}" '.issues[] | select(.owner == "factory" or .owner == "shared-skills" or .owner == "upstream") |
+      [.owner, $source, .id, .summary] | @tsv' "$file" || return 1
+  done | sort -u
+}
+
 preflight() {
   ! synced_copy || die "$MAIN is a Syncthing copy of a Berry project. Landing here would commit to a synced main: run it on Berry"
   ! unlisted_checkout || die "$MAIN is outside $(host_dir), so the run viewer cannot list this run. Clone the project to $(host_dir)/<group>/<project>-$FEATURE, check out main there, and run from that clone"
@@ -1090,11 +1098,16 @@ preflight() {
   [ -z "$(git -C "$MAIN" status --porcelain)" ] || die "$MAIN: main has uncommitted changes"
   [ -f "$SPEC" ] && compgen -G "$ISSUES/*.md" >/dev/null || die "$SET has no spec.md or no issues/*.md"
   local f   # worktrees are cut from main, so the spec and every ticket must be committed there
-  for f in "$SPEC" "$ISSUES"/*.md; do
+  for f in "$SPEC" "$SETDIR/scope.md" "$SETDIR/approved-scope" "$ISSUES"/*.md; do
     f=${f#"$MAIN"/}   # repository-relative, whatever the current directory is
     git -C "$MAIN" ls-files --error-unmatch -- "$f" >/dev/null 2>&1 \
       || die "$f is not committed on main, so the worktree would lack it. Commit it (check .gitignore does not exclude .scratch/), then run again"
   done
+  APPROVED="$(scope_hash)" || exit 1
+  [ -f "$SETDIR/approved-scope" ] && [ ! -L "$SETDIR/approved-scope" ] && [ "$(cat "$SETDIR/approved-scope")" = "$APPROVED" ] || die "scope.md needs approval"
+  load_prompts
+
+  LIMIT_RESUME="${TEMPLATES[resume]}"
   [ -f "$MAIN/.factory.env" ] || die "$MAIN has no .factory.env naming its verify skill (VERIFY_SKILL=<folder>). Run create-verification-skill first"
   configure_agent_scope
   VERIFY_SKILL="$(sed -n -E 's/^[[:space:]]*VERIFY_SKILL=["'\'']?([^"'\'']*)["'\'']?[[:space:]]*$/\1/p' "$MAIN/.factory.env" | tail -1)"
@@ -1129,6 +1142,11 @@ preflight() {
   CORRECT_SKILL="$(installed_skill_file "${BUILDER%%:*}" correct)" || die "missing correct skill for ${BUILDER%%:*} on this host"
   INTERROGATE_SKILL="$(installed_skill_file "$judge_cli" interrogate)" || die "missing interrogate skill for $judge_cli on this host"
   ARENA_SKILL="$(installed_skill_file "$judge_cli" arena)" || die "missing arena skill used by interrogate for $judge_cli on this host"
+  [ -f "${FIX_SKILL%/*}/worker.md" ] || die "missing Poteto worker.md"
+  TDD_SKILL="$(installed_skill_file "${BUILDER%%:*}" tdd)" || die "missing tdd skill"
+  MAINTENANCE_SKILL="$(installed_skill_file "${BUILDER%%:*}" maintain-verification-skill)" || die "missing maintain-verification-skill"
+  PERFORMANCE_SKILL="$(installed_skill_file "${BUILDER%%:*}" performance-optimization)" || die "missing performance-optimization"
+  SCOPE="$(render scope brief "$(cat "$SETDIR/scope.md")")" || exit 1
   [ ! -f "$EVIDENCE/halt" ] || die "$FEATURE is halted after a landing failed"
 }
 
@@ -1183,16 +1201,6 @@ load_set() {
 }
 
 # ---- scheduling ----
-# free_kib: available memory in KiB. Linux reads MEMINFO; macOS counts free, inactive, speculative and purgeable pages.
-free_kib() {
-  if [ -r "$MEMINFO" ]; then awk '/^MemAvailable:/ { print $2 }' "$MEMINFO"
-  elif command -v vm_stat >/dev/null; then
-    vm_stat | awk '/page size of/ { for (i = 1; i < NF; i++) if ($i == "of") size = $(i + 1) }
-      /^Pages (free|inactive|speculative|purgeable):/ { sub(/\.$/, "", $NF); pages += $NF }
-      END { if (size) printf "%d\n", pages * size / 1024 }'
-  fi
-}
-mem_ok() { local f; f="$(free_kib)"; [ -n "$f" ] && [ "$f" -ge "$MEM_MIN_KIB" ]; }
 # next_ready: the first ticket that is ready, never started, and not running now.
 # A failed or merged ticket keeps its snapshot entry, so it never restarts.
 next_ready() {
@@ -1271,6 +1279,10 @@ cmd_run() {
   exec 8>"$EVIDENCE/run.lock"
   flock -n 8 || die "$FEATURE already has a run in progress"
 
+  if [ ! -f "$EVIDENCE/approved-scope" ] || [ "$(cat "$EVIDENCE/approved-scope")" != "$APPROVED" ]; then
+    rm -f "$EVIDENCE"/markers/set-{verify,proof,lenses,retro,correct}
+    printf '%s\n' "$APPROVED" | atomic "$EVIDENCE/approved-scope"
+  fi
   BACKEND_COMMIT=""; pin_backend
   # A ticket or set still marked running belongs to a run that ended without recording its outcome: it failed.
   local c state
@@ -1308,14 +1320,13 @@ cmd_run() {
         waiting=1
       fi
     elif [ ! -f "$EVIDENCE/halt" ] && [ "$set_started" -eq 0 ]; then
-      while [ "${#JOBS[@]}" -lt 2 ]; do
+      if [ "${#JOBS[@]}" -eq 0 ]; then
         id="$(next_ready)" || exit 1
-        [ -n "$id" ] || break
-        if [ "${#JOBS[@]}" -gt 0 ] && ! mem_ok; then waiting=1; break; fi
-        # The integration branch is made once, before the first job, so no job races to make it.
-        [ "$integrated" -eq 1 ] || { ensure_integration || exit 1; integrated=1; }
-        start_job "$id"; started=1
-      done
+        if [ -n "$id" ]; then
+          [ "$integrated" -eq 1 ] || { ensure_integration || exit 1; integrated=1; }
+          start_job "$id"; started=1
+        fi
+      fi
       if [ "${#JOBS[@]}" -eq 0 ] && set_ready; then
         [ "$integrated" -eq 1 ] || { ensure_integration || exit 1; integrated=1; }
         start_job set; started=1; set_started=1
@@ -1364,7 +1375,7 @@ cmd_status() {
   if [ -f "$EVIDENCE/halt" ]; then halted=", halted after a landing failed"; failed=1; fi
   echo "ticket set $FEATURE: run $runstate$halted"
   local reset
-  if [ "$alive" -eq 1 ] && reset="$(limit_until)"; then echo "waiting for the Claude usage limit to reset at $(aest "$reset")"; fi
+  if [ "$alive" -eq 1 ] && reset="$(limit_until)"; then echo "waiting for the Claude usage limit to reset at $(melbourne_time "$reset")"; fi
   [ ! -f "$EVIDENCE/backend-commit" ] || echo "backend commit: $(cat "$EVIDENCE/backend-commit")"
   for c in $(ids); do
     total=$((total + 1))
@@ -1395,23 +1406,17 @@ cmd_status() {
 }
 
 case "${1:-}" in
+  approve) shift; cmd_approve "$@" ;;
+  followups) shift; cmd_followups "$@" ;;
   run) shift; cmd_run "$@" ;;
   status) shift; cmd_status "$@" ;;
   retry) shift; cmd_retry "$@" ;;
   *) cat >&2 <<USAGE
-usage: factory run|status <ticket-set>
+usage: factory approve|run|status <ticket-set>
+       factory followups [project-root]
        factory retry <ticket-set> <id>|set...
 
-A built ticket merges into the integration branch without a review. Then five set lenses review the whole change in
-parallel: code-review, thermo-nuclear-review, thermo-nuclear-code-quality-review, performance-optimization and
-principle-test-behavior-not-implementation. A lens ends with FINDINGS (a finding is required), NITS (every finding is
-optional) or CLEAN. The set's builder session fixes the required findings. The loop ends when a round has no required
-finding, or fails at round 15. The first round reviews the whole change; a later round only checks the findings and
-their fix. After the final proof, retro reviews every session of the set and correct fixes the issues in this
-repository; their commits go through the lenses and the proof again. factory/improvements.json is the report.
-Override the roles with BUILDER (builds, proofs, review fixes, merge conflicts, retro and correct), REVIEWER (the set
-lenses and interrogate seats), DESIGN_REVIEWER (the code quality lens) or JUDGE (interrogate).
-Use cli:model[:effort] for each role.
+Read prompts/README.md for the builder, independent reviews, proof and maintenance workflow.
 USAGE
      exit 2 ;;
 esac

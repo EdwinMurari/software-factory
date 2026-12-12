@@ -1,0 +1,1 @@
+Identify performance risks and the representative workloads and measurements needed for proof. Assess available measurements and specify missing comparisons. Require the builder to benchmark affected workloads during verification, after parallel review ends.

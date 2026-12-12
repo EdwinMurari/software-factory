@@ -1,0 +1,3 @@
+Prove the ticket set on a real instance with the verify skill at {{verification}}/SKILL.md. Run {{verify}} test in full. Fix failures and repeat the affected proof. Backend pin: {{backend}}.
+Use {{performance}} and Poteto Mode for performance verification. Read the performance reviews under {{logs}}/set-lenses. For affected workloads measure the baseline and candidate under comparable conditions. Report the workload, conditions, results, regression checks and evidence location. If there is no relevant workload, explain why.
+End with PERFORMANCE: measured <evidence and result> or PERFORMANCE: unaffected <reason>. If a required measurement cannot run or verification exits {{blocked}}, stop and end with BLOCKED: <reason>.

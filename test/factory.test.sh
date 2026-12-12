@@ -95,8 +95,8 @@ esac
 [ "$kind" = lens ] || printf '%s\n' "$p" >>"$FAKE_STATE/prompt-${PWD##*/}-$kind"
 result="$(run_fake() {
   if [ "$kind" = interrogate ]; then
-    proof_dir="$(sed -n "s/^Put each seat's worktree under \(.*\), and its prompt, log and report under .*\. Write the output to .*$/\1/p" <<<"$p")"
-    seat_logs="$(sed -n "s/^Put each seat's worktree under .*, and its prompt, log and report under \(.*\)\. Write the output to .*$/\1/p" <<<"$p")"
+    proof_dir="$(sed -n "s/^.*Put each seat's worktree under \(.*\), and its prompt, log and report under .*\. Write the output to .*$/\1/p" <<<"$p")"
+    seat_logs="$(sed -n "s/^.*Put each seat's worktree under .*, and its prompt, log and report under \(.*\)\. Write the output to .*$/\1/p" <<<"$p")"
     [ -d "$seat_logs" ] || exit 1
     report="$(sed -n 's/^.*Write the output to \(.*\)\.$/\1/p' <<<"$p")"
     [ -n "$proof_dir" ] && [ -n "$report" ] || exit 1
@@ -136,12 +136,16 @@ result="$(run_fake() {
     echo retro >>"$FAKE_STATE/retro.log"
     out="$(sed -n 's/^.*Write the issues that you present to \(.*\) as JSON: .*$/\1/p' <<<"$p")"
     [ -n "$out" ] || exit 1
-    two='{"issues": [{"id": "R1", "category": "Automated checks", "summary": "Tests sleep to wait for the server"}, {"id": "R2", "category": "Global AGENTS.md", "summary": "The global AGENTS.md repeats a skill rule"}]}'
+    two='{"verification":"current","issues": [{"id": "R1", "owner": "project", "category": "Automated checks", "summary": "Tests sleep to wait for the server"}, {"id": "R2", "owner": "shared-skills", "category": "Global AGENTS.md", "summary": "The global AGENTS.md repeats a skill rule"}]}'
     case "${RETRO:-none}" in
-      none) echo '{"issues": []}' >"$out" ;;
+      none) echo '{"verification":"current","issues": []}' >"$out" ;;
+      unchecked) echo '{"issues":[]}' >"$out" ;;
+      drift) jq '.verification="targeted" | .issues[0].owner="verification"' <<<"$two" >"$out" ;;
+      outside) jq '.issues[0].owner="factory"' <<<"$two" >"$out" ;;
+      external) jq '.issues[1].owner = "factory"' <<<"$two" >"$out" ;;
       two) printf '%s\n' "$two" >"$out" ;;
       duplicate) jq '.issues[1].id = "R1"' <<<"$two" >"$out" ;;
-      edit) echo x >stray; echo '{"issues": []}' >"$out" ;;
+      edit) echo x >stray; echo '{"verification":"current","issues": []}' >"$out" ;;
       missing) ;;
       crash) exit 1 ;;
     esac
@@ -203,6 +207,7 @@ result="$(run_fake() {
       NOVERDICT) echo "looks fine" ;;
       EXTRA) printf 'VERDICT: CLEAN\nmore text\n' ;;
       DUPLICATE) printf 'VERDICT: CLEAN\nVERDICT: CLEAN\n' ;;
+      SAME) printf 'Same defect\nVERDICT: FINDINGS\n' ;;
       FINDINGS|EDIT|COMMIT) printf 'FINDING-%s-%s-r%s\nVERDICT: FINDINGS\n' "$model" "$skill" "$n" ;;
       NITS) printf 'optional idea\nVERDICT: NITS\n' ;;
       *) printf 'no findings\nVERDICT: CLEAN\n' ;;
@@ -231,7 +236,7 @@ result="$(run_fake() {
     fi
     [ "${REPAIR_BASE:-}" != 1 ] || rm -f base-bad
     echo built >"built-${PWD##*/}${SET_NAME:+-$SET_NAME}.txt"; [ "${FAKE:-}" = badcheck ] && touch bad; [ "${FAKE:-}" = breakverify ] && printf '#!/usr/bin/env bash\nexit 1\n' >"${BREAKPATH:-verify.sh}"; git add -A; git commit -qm Build ;;
-  *"Fix every finding in "*"/interrogate.md."*)
+  *"Fix every required finding in "*"/interrogate.md."*)
     [ -e "$FAKE_STATE/proof-seats" ] && seats="$(tail -n 1 "$FAKE_STATE/proof-seats")" &&
       [ -d "$seats/seat one" ] && [ -d "$seats/seat two" ] || exit 1
     echo fixed >proof-output.txt && git add proof-output.txt && git commit -qm 'Fix proved finding' || exit 1
@@ -251,11 +256,14 @@ result="$(run_fake() {
     fi
     [ "${FAKE:-}" != verifyfail ] || exit 1
     [ -z "${PROOF_FAIL_AFTER_CORRECT:-}" ] || [ ! -f lint-rule.txt ] || exit 1
-    verify="$(sed -n 's/^.* Run \(.*\) test one time, in full\..*$/\1/p' <<<"$p")"
+    verify="$(sed -n 's/^.* Run \(.*\) test in full\..*$/\1/p' <<<"$p")"
     # A blocked verify skill is reported as the prompt asks: its last line on a BLOCKED line.
     verify_out="$("$verify" test)"; verify_rc=$?
-    if [ "$verify_rc" -eq 75 ] && grep -q 'exits with code 75' <<<"$p"; then printf 'BLOCKED: %s\n' "$(tail -n 1 <<<"$verify_out")"; return; fi
+    if [ "$verify_rc" -eq 75 ] && grep -q 'exits 75' <<<"$p"; then printf 'BLOCKED: %s\n' "$(tail -n 1 <<<"$verify_out")"; return; fi
     [ "$verify_rc" -eq 0 ] || exit 1
+    if [ "${VERIFY_FIX:-}" = scope ]; then
+      echo extra >>.scratch/feat/scope.md; git commit -qam 'Change approval'
+    fi
     if [ "${VERIFY_FIX:-}" = detached ]; then
       git switch -q --detach && echo detached >proof-worker.txt &&
         git add proof-worker.txt && git commit -qm 'Detached proof' || exit 1
@@ -276,7 +284,7 @@ result="$(run_fake() {
     git checkout --theirs shared.txt && git add shared.txt && git commit -qm Merge ;;
   *) echo "unexpected prompt" >&2; exit 1 ;;
 esac
-  echo ok
+  if [ "$kind" = proof ] && [ -z "${NO_PERF:-}" ]; then echo "${PERF_RESULT:-PERFORMANCE: unaffected fixture has no workload}"; else echo ok; fi
 }; run_fake)" || exit $?
 case "$cli" in
   claude)
@@ -289,7 +297,6 @@ ln -s agent-fake "$T/bin/claude"
 ln -s agent-fake "$T/bin/codex"
 cat >"$T/bin/sleep" <<'X'
 #!/usr/bin/env bash
-if [ -n "${MEM_ACK_FILE:-}" ] && [ "$1" = 7 ]; then touch "$MEM_ACK_FILE"; fi
 if [ -n "${HB_CAPTURE:-}" ] && [ "$1" = 1 ]; then
   echo "$PPID" >"$FAKE_STATE/heartbeat-pid"
   if [ "$HB_CAPTURE" = barrier ]; then
@@ -320,6 +327,8 @@ setup() {
   git init -q -b main; git config user.email t@t; git config user.name t
   mkdir -p .scratch/feat/issues .claude/skills/v
   echo spec >.scratch/feat/spec.md
+  echo "Approved fixture" >.scratch/feat/scope.md
+  bash "$SRC" approve .scratch/feat || exit 1
   printf '# 01: t\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/01-t.md
   printf '# 02: u\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/02-u.md
   printf '# 03: v\n\n**Blocked by:** None\n\n**Status:** needs-triage\n' >.scratch/feat/issues/03-v.md
@@ -334,16 +343,69 @@ st() { grep -m1 Status "$T/proj/.scratch/feat/issues/$1-"*.md | sed 's/.*:\** */
 export FAKE_EVID="$T/proj/.scratch/feat/factory"
 export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T" FAKE_STATE="$T" FAKE_MAIN="$T/proj" HEARTBEAT_SECS=1
 export HOME="$T/home"
-unset CODEX_HOME BUILDER FIXER REVIEWER DESIGN_REVIEWER JUDGE IMPLEMENTER REVIEWERS MERGER MEMINFO MEM_MIN_KIB MEM_POLL_SECS MEM_ACK_FILE
-for skill in code-review thermo-nuclear-review thermo-nuclear-code-quality-review performance-optimization principle-test-behavior-not-implementation interrogate arena poteto-mode retro correct writing-for-agents; do
+unset CODEX_HOME BUILDER FIXER REVIEWER DESIGN_REVIEWER JUDGE IMPLEMENTER REVIEWERS MERGER MEM_POLL_SECS
+for skill in tdd maintain-verification-skill code-review thermo-nuclear-review thermo-nuclear-code-quality-review performance-optimization principle-test-behavior-not-implementation interrogate arena poteto-mode retro correct writing-for-agents; do
   for skilldir in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
     mkdir -p "$skilldir/$skill"
+    touch "$skilldir/$skill/worker.md"
     printf '# fake skill\n' >"$skilldir/$skill/SKILL.md"
   done
 done
 F=(bash "$SRC"); S=.scratch/feat; E="$T/proj/.scratch/feat/factory"
 ok=1; check() { if eval "$2"; then echo "  ok: $1"; else echo "  FAIL: $1"; ok=0; fi; }
 run() { (cd "$T/proj" && "${F[@]}" run "${1:-$S}") >"$T/run.log" 2>&1; rc=$?; }
+
+echo "== scope and prompt boundaries"
+setup
+mkdir -p "$T/fixture with spaces/bin"
+cp "$SRC" "$T/fixture with spaces/bin/factory"
+cp -R "$(dirname "$SRC")/../prompts" "$T/fixture with spaces/"
+rm "$T/fixture with spaces/prompts/proof.md"
+bash "$T/fixture with spaces/bin/factory" run "$S" >"$T/run.log" 2>&1; rc=$?
+check "a missing prompt stops before the first agent" '[ "$rc" -ne 0 ] && grep -q "missing prompt .*proof.md" "$T/run.log" && [ ! -e "$T/cli.log" ]'
+setup
+echo changed >>"$S/scope.md"; git add -A; git commit -qm changed; run
+check "changing the approved brief stops before the first agent" '[ "$rc" -ne 0 ] && grep -q "needs approval" "$T/run.log" && [ ! -e "$T/cli.log" ]'
+printf '%s\n' 'Keep {{task}} and $(touch unexpected) literal' >"$S/scope.md"
+"${F[@]}" approve "$S"; git add -A; git commit -qm approved; run
+check "approved text stays literal across rendering and review" '
+  [ "$rc" -eq 0 ] && [ ! -e unexpected ] &&
+  grep -Fq "{{task}} and \$(touch unexpected)" "$T/prompt-01-build" &&
+  grep -Fq "{{task}} and \$(touch unexpected)" "$T/prompt-set-interrogate"
+'
+setup; seq 25 >"$S/scope.md"
+"${F[@]}" approve "$S" >"$T/run.log" 2>&1; rc=$?
+check "approval refuses a brief longer than one screen" '[ "$rc" -ne 0 ] && grep -q "24 lines" "$T/run.log"'
+setup; git rm -q "$S/scope.md"; git commit -qm missing; run
+check "a missing scope cannot launch an agent" '[ "$rc" -ne 0 ] && [ ! -e "$T/cli.log" ]'
+setup; VERIFY_FIX=scope run
+check "proof cannot expand the approved brief" '[ "$rc" -ne 0 ] && [ "$(st 01)" = ready-for-agent ] && grep -q "approved scope changed" "$E/stage.json"'
+setup; RETRO=unchecked run
+check "retro must assess verification coverage" '[ "$rc" -ne 0 ] && grep -q "verification assessment" "$E/stage.json"'
+setup; RETRO=drift run
+check "verified drift goes to the builder for maintenance" '[ "$rc" -eq 0 ] && grep -q "maintain-verification-skill" "$T/prompt-set-correct" && grep -q targeted "$E/improvements.json"'
+setup; RETRO=drift CORRECT=none run
+check "unresolved verification drift prevents landing" '[ "$rc" -ne 0 ] && grep -q "verification drift remains" "$E/stage.json"'
+setup; RETRO=outside run
+check "external findings need no correction session" '[ "$rc" -eq 0 ] && [ ! -d "$E/logs/set-correct" ] && [ "$("${F[@]}" followups "$T/proj" | wc -l)" = 2 ]'
+setup; PERF_RESULT="PERFORMANCE: measured fixture baseline 8ms candidate 6ms" run
+check "proof preserves measured evidence for the judge" '[ "$rc" -eq 0 ] && grep -q "baseline 8ms candidate 6ms" "$E/logs/set-proof.md" && grep -q "performance evidence" "$T/prompt-set-interrogate"'
+setup; PERF_RESULT="BLOCKED: missing representative workload" run
+check "a blocked measurement stops before judgment" '[ "$rc" -ne 0 ] && grep -q "missing representative workload" "$E/stage.json" && [ ! -e "$T/interrogate.log" ]'
+setup; NO_PERF=1 run
+check "a missing performance decision records a failed proof and prevents landing" '
+  [ "$rc" -ne 0 ] && [ "$(st 01)" = ready-for-agent ] &&
+  jq -e ".set.stage == \"proof\" and .set.state == \"failed\" and (.set.reason | contains(\"performance\"))" "$E/stage.json" >/dev/null &&
+  jq -se "last | .ticket == \"set\" and .stage == \"proof\" and .outcome == \"failed\"" "$E/timeline.jsonl" >/dev/null
+'
+setup; RETRO=external run
+check "factory findings stay separate and one builder corrects the project" '
+  [ "$rc" -eq 0 ] && [ "$(grep -c "^--session-id " "$T/sessions.log")" -eq 1 ] &&
+  [ "$(cut -d" " -f2 "$T/sessions.log" | sort -u | wc -l)" -eq 1 ] &&
+  "${F[@]}" followups "$T/proj" >"$T/followups" &&
+  grep -q "^factory.*R2" "$T/followups" && [ "$(wc -l <"$T/followups")" -eq 1 ] &&
+  "${F[@]}" followups "$T/proj" | cmp - "$T/followups"
+'
 
 echo "== agent memory cap"
 cat >"$T/bin/systemd-run" <<'X'
@@ -382,7 +444,7 @@ check "omitting the cap starts agents directly even if systemd-run exists" '
 rm "$T/bin/systemd-run"
 
 mkdir "$T/path-without-systemd"
-for utility in awk bash cat cp date dirname flock git grep jq ls mkdir ps rm sed seq tail touch; do
+for utility in readlink wc head tr uuidgen awk bash cat cp date dirname flock git grep jq ls mkdir ps rm sed seq tail touch; do
   ln -s "$(command -v "$utility")" "$T/path-without-systemd/$utility"
 done
 setup
@@ -425,7 +487,7 @@ check "build evidence has the final message" "[ \"\$(cat $E/logs/01-build.md)\" 
 check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"proof\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
 check "the reviewer defaults to Codex sol at medium effort" "grep -q 'codex.*-m gpt-6.1-sol.*model_reasoning_effort=\"medium\"' $T/cli.log"
 check "the builder defaults to Claude Opus at medium effort" "grep -qF '$HOME/.claude/skills/tdd/SKILL.md' $T/prompt-01-build && grep -q 'claude.*--model claude-opus-5-5 --effort medium' $T/cli.log"
-check "the design reviewer runs the code quality lens on Claude Opus at high effort" "grep -qF '$HOME/.claude/skills/thermo-nuclear-code-quality-review/SKILL.md' $T/prompt-feat-quality && grep -q 'claude.*--model claude-opus-5-5 --effort high' $T/cli.log && grep -qF 'the thermo-nuclear-review skill' $T/prompt-feat-defects"
+check "the design reviewer runs the code quality lens on Claude Opus at high effort" "grep -qF '$HOME/.claude/skills/thermo-nuclear-code-quality-review/SKILL.md' $T/prompt-feat-quality && grep -q 'claude.*--model claude-opus-5-5 --effort high' $T/cli.log && grep -qF 'thermo-nuclear-review/SKILL.md' $T/prompt-feat-defects"
 
 echo "== integration branch"
 setup; sed_in .scratch/feat/issues/02-u.md 's/Blocked by:\*\* 01/Blocked by:** None/'
@@ -438,13 +500,13 @@ check "the verification runs one time, on the integration branch, before any tic
 setup; sed_in .scratch/feat/issues/02-u.md 's/Blocked by:\*\* 01/Blocked by:** None/'
 echo base >shared.txt; git add -A; git commit -qm base
 FAKE=pairconflict run
-check "the builder session of the second ticket resolves its conflict with the first" '
-  [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] && t="$(basename "$(ls "$E"/logs/0[12]-merge.log)" -merge.log)" &&
-    grep -qx -- "--resume $(cat "$E/sessions/$t") set" "$T/sessions.log"
+check "serial tickets share a session and start from integration" '
+  [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
+  grep -qx -- "--resume $(cat "$E/sessions/set") 02" "$T/sessions.log" && grep -q built-01 "$T/seen-02"
 '
 
 setup; sed_in .scratch/feat/issues/02-u.md 's/Blocked by:\*\* 01/Blocked by:** None/'
-sed_in .claude/skills/v/verify.sh 's/\[ ! -f bad \]/[ ! -f bad ] \&\& ! { [ -f half-a ] \&\& [ -f half-b ]; }/'
+sed_in .claude/skills/v/verify.sh 's/\[ ! -f bad \]/[ ! -f bad ] \&\& ! { [ -f half-a ] \&\& [ -f half-b ] \&\& [[ "$(git branch --show-current)" = integration\/* ]]; }/'
 git add -A; git commit -qm combo
 FAKE=combo run
 check "a merge that fails the fast check on the integration branch fails its ticket and lands nothing" "[ $rc -ne 0 ] && [ \$(git -C $T/proj rev-list --count main) = 2 ] && [ \"\$(st 01)\$(st 02)\" = ready-for-agentready-for-agent ] && [ \"\$(jq '[.[] | select(.state == \"failed\" and .stage == \"merge\")] | length' $E/stage.json)\" = 1 ] && [ \"\$(jq -r '.set // \"none\"' $E/stage.json)\" = none ] && [ \$(git -C $T/proj ls-tree --name-only integration/feat half-a half-b | wc -l) = 1 ]"
@@ -463,23 +525,17 @@ setup; sed_in .scratch/feat/issues/02-u.md 's/Blocked by:\*\* 01/Blocked by:** N
 printf '# 04: fourth\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/feat/issues/04-x.md
 git add -A; git commit -qm parallel
 rm -f "$T"/started-* "$T/release"
-printf 'MemAvailable: 8388608 kB\n' >"$T/high-meminfo"
-(cd "$T/proj" && BARRIER=1 MEMINFO="$T/high-meminfo" MEM_MIN_KIB=2097152 "${F[@]}" run "$S") >"$T/parallel.log" 2>&1 & runner=$!
-for _ in $(seq 100); do [ -e "$T/started-01" ] && [ -e "$T/started-02" ] && break; sleep 0.1; done
+(cd "$T/proj" && BARRIER=1 "${F[@]}" run "$S") >"$T/parallel.log" 2>&1 & runner=$!
+for _ in $(seq 100); do [ -e "$T/started-01" ] && break; sleep 0.1; done
 (cd "$T/proj" && "${F[@]}" status "$S") >"$T/status.log" 2>&1; status_rc=$?
-check "two tickets run and a third waits" "[ -e $T/started-01 ] && [ -e $T/started-02 ] && [ ! -e $T/started-04 ]"
+check "one builder serialises independent tickets" "[ -e $T/started-01 ] && [ ! -e $T/started-02 ] && [ ! -e $T/started-04 ]"
 check "status shows running, ready and not for agent" "[ $status_rc -eq 3 ] && grep -q '01 .*running:' $T/status.log && grep -q '04 .*ready' $T/status.log && grep -q '03 .*not for agent' $T/status.log"
 touch "$T/release"; wait "$runner" || true
 
-setup; rm -f "$T"/started-* "$T/release"; printf 'MemAvailable: 0 kB\n' >"$T/meminfo"; rm -f "$T/mem-checked"
-sed_in .scratch/feat/issues/02-u.md 's/Blocked by:\*\* 01/Blocked by:** None/'
-git add -A; git commit -qm memory
-(cd "$T/proj" && BARRIER=1 MEMINFO="$T/meminfo" MEM_MIN_KIB=2097152 MEM_ACK_FILE="$T/mem-checked" MEM_POLL_SECS=7 "${F[@]}" run "$S") >"$T/memory.log" 2>&1 & runner=$!
-for _ in $(seq 100); do [ -e "$T/started-01" ] && break; sleep 0.1; done
-for _ in $(seq 100); do [ -e "$T/mem-checked" ] && break; sleep 0.1; done
-check "low memory permits one ticket and delays the next" "[ -e $T/mem-checked ] && [ -e $T/started-01 ] && [ ! -e $T/started-02 ]"
-touch "$T/release"; wait "$runner" || true
-check "delayed ticket starts once no ticket runs" "[ -e $T/started-02 ]"
+check "the same session handles all three tickets and proof" '
+  [ "$(cut -d" " -f2 "$T/sessions.log" | sort -u | wc -l)" -eq 1 ] &&
+  [ "$(grep -c ^--resume "$T/sessions.log")" -eq 3 ] && [ "$(st 04)" = done ]
+'
 
 setup; FAKE=crash run; unset FAKE
 (cd "$T/proj" && "${F[@]}" status "$S") >"$T/status.log" 2>&1; status_rc=$?
@@ -495,11 +551,11 @@ echo "== Claude usage limit"
 setup; LIMIT_MARGIN_SECS=0 FAKE_LIMIT=1 run
 check "a builder that hits the usage limit resumes its session after the reset and the set lands" '
   [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] && [ "$(tr "\n" " " <"$T/limit.log")" = "limited continued " ] &&
-    id="$(cat "$E/sessions/01")" && [ "$(grep " 01$" "$T/sessions.log" | head -n 2)" = "$(printf -- "--session-id %s 01\n--resume %s 01" "$id" "$id")" ]
+    id="$(cat "$E/sessions/set")" && [ "$(grep " 01$" "$T/sessions.log" | head -n 2)" = "$(printf -- "--session-id %s 01\n--resume %s 01" "$id" "$id")" ]
 '
 check "the build log keeps both attempts and the run log names the reset time" '
   [ "$(grep -c "\"subtype\":\"init\"" "$E/logs/01-build.log")" = 1 ] && grep -q rate_limit_event "$E/logs/01-build.log" &&
-    [ "$(cat "$E/logs/01-build.md")" = ok ] && grep -q "hit the Claude usage limit; it resumes after .* AEST" "$T/run.log"
+    [ "$(cat "$E/logs/01-build.md")" = ok ] && grep -q "hit the Claude usage limit; it resumes after .* A[E][SD]T" "$T/run.log"
 '
 setup; LIMIT_MARGIN_SECS=0 LIMIT_MAX_WAITS=2 FAKE_LIMIT=9 run
 check "a limit that does not reset fails the ticket after the last wait" '
@@ -509,7 +565,7 @@ setup; mkdir -p "$E"; echo '*' >"$E/.gitignore"; echo "$(( $(date +%s) + 3 ))" >
 (cd "$T/proj" && LIMIT_MARGIN_SECS=0 MEM_POLL_SECS=1 "${F[@]}" run "$S") >"$T/run.log" 2>&1 & runner=$!
 sleep 1
 (cd "$T/proj" && LIMIT_MARGIN_SECS=0 "${F[@]}" status "$S") >"$T/status.log" 2>&1
-check "no job starts while the usage limit lasts, and status shows the wait" "[ ! -e $E/logs/01-build.log ] && grep -q 'waiting for the Claude usage limit to reset at .* AEST' $T/status.log"
+check "no job starts while the usage limit lasts, and status shows the wait" "[ ! -e $E/logs/01-build.log ] && grep -q 'waiting for the Claude usage limit to reset at .* A[E][SD]T' $T/status.log"
 wait "$runner"; rc=$?
 check "the run starts the work after the reset" "[ $rc -eq 0 ] && [ \"\$(st 01)\$(st 02)\" = donedone ]"
 
@@ -655,7 +711,6 @@ FAKE=breakverify run; unset FAKE
 check "root skill: a branch that breaks verify.sh never reaches main" "[ $rc -ne 0 ] && [ \"\$(st 01)\" = ready-for-agent ] && [ \$(git -C $T/proj rev-list --count main) = 2 ]"
 
 M=gpt-6.1-sol O=claude-opus-5-5
-FIX_RULES="Where a finding names a wider defect, fix every case of it in the change. If a finding is wrong, change nothing for it and give the reason in your final message."
 CHECK_RULES="For each required finding in your report, say if it is fixed or if the fixer's reason holds. A defect that the fix made is a required finding. Any other new finding is optional."
 setup; CLAUDE_EARLY_RESULT=1 run
 check "a Claude agent resumed by a late background task is judged by its last result" '
@@ -678,33 +733,40 @@ check "clean lenses allow verification and landing" "[ $rc = 0 ] && [ \"\$(st 01
 
 check "each lens gets the specified skill and the full-set prompt" '
   (for pair in scope:code-review defects:thermo-nuclear-review quality:thermo-nuclear-code-quality-review performance:performance-optimization tests:principle-test-behavior-not-implementation; do
-    ref="the ${pair#*:} skill"; [ "${pair%:*}" != quality ] || ref="the skill at $HOME/.claude/skills/${pair#*:}/SKILL.md"
-    grep -qFx "Use $ref to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. The spec is $S/spec.md and the tickets are in $S/issues. Earlier rounds: none." "$T/prompt-feat-${pair%:*}" || exit 1
+    ref="$HOME/.agents/skills/${pair#*:}/SKILL.md"; [ "${pair%:*}" != quality ] || ref="$HOME/.claude/skills/${pair#*:}/SKILL.md"
+    grep -qFx "Use $ref to review git diff main...HEAD." "$T/prompt-feat-${pair%:*}" || exit 1
+    grep -qF "Approved fixture" "$T/prompt-feat-${pair%:*}" || exit 1
   done) &&
-    grep -qFx "Do not measure or optimise. Check the diff against the patterns that the skill lists." "$T/prompt-feat-performance" &&
+    grep -qF "representative workloads" "$T/prompt-feat-performance" &&
     grep -qFx "Review the tests in the diff. No tautological test." "$T/prompt-feat-tests" &&
-    grep -qFx "Change no file. Keep the report short and precise: for each finding give the file and line, the defect and its effect, with no summary of the change. Approve a change that meets its spec and improves the code, even if it is not perfect. When a finding is one case of a wider defect in the change, name the wider defect. Label each finding required or optional: a required finding must change before merge. End your final message with exactly one line: VERDICT: FINDINGS if a finding is required, VERDICT: NITS if every finding is optional, or VERDICT: CLEAN." "$T/prompt-feat-scope"
+    grep -qF "VERDICT: NITS" "$T/prompt-feat-scope"
 '
 
 echo "== set fixes"
+setup; RV="feat-scope/$M/1=SAME feat-scope/$M/2=SAME" run
+check "a repeated report sends the previous evidence back for diagnosis" '
+  [ "$rc" -eq 0 ] && grep -Fq "Compare $E/logs/set-lenses/000001/r1-code-review.md and the builder" "$T/prompt-set-fix"
+'
 setup; RV="feat-scope/$M/1=FINDINGS feat-performance/$M/1=FINDINGS feat-scope/$M/2=FINDINGS" run
 d="$E/logs/set-lenses"
 check "one set session fixes the reports with findings and runs the proof, and only the lenses with a finding check each fix" '
   [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
     [ "$(grep -c "^Fix every required finding" "$T/prompt-set-fix")" -eq 2 ] && [ ! -e "$T/prompt-set-ruling" ] &&
-    grep -qFx "Fix every required finding in $d/000001/r1-code-review.md, $d/000001/r1-performance-optimization.md. $FIX_RULES The spec is $S/spec.md and the tickets are in $S/issues. Earlier rounds: none. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-set-fix" &&
-    grep -qFx "Fix every required finding in $d/000002/r2-code-review.md. $FIX_RULES The spec is $S/spec.md and the tickets are in $S/issues. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-set-fix" &&
-    id="$(cat "$E/sessions/set")" && [ "$(grep " set$" "$T/sessions.log")" = "$(printf -- "--session-id %s set\n--resume %s set\n--resume %s set" "$id" "$id" "$id")" ] &&
+    grep -qFx "Fix every required finding in $d/000001/r1-code-review.md, $d/000001/r1-performance-optimization.md." "$T/prompt-set-fix" &&
+    grep -qFx "Fix every required finding in $d/000002/r2-code-review.md." "$T/prompt-set-fix" &&
+    id="$(cat "$E/sessions/set")" && [ "$(grep " set$" "$T/sessions.log")" = "$(printf -- "--resume %s set\n--resume %s set\n--resume %s set" "$id" "$id" "$id")" ] &&
     [ "$(sort -u "$T/head-feat-scope" | wc -l)" -eq 3 ] && [ "$(wc -l <"$T/head-feat-performance")" -eq 2 ] &&
     [ "$(wc -l <"$T/head-feat-defects")" -eq 1 ] && [ "$(wc -l <"$T/head-feat-quality")" -eq 1 ] &&
-    grep -qF "Your last report is $d/000001/r1-performance-optimization.md. The fix is git diff $(sed -n 1p "$T/head-feat-scope")..HEAD. The fixer'"'"'s answer is $d/000001/fix.md." "$T/prompt-feat-performance"
+    grep -qF "Your last report is $d/000001/r1-performance-optimization.md." "$T/prompt-feat-performance" &&
+    grep -qF "Compare $(sed -n 1p "$T/head-feat-scope") with HEAD" "$T/prompt-feat-performance"
 '
 
-check "a fix reads poteto-mode, tests only its changes and keeps its final message short" '
-  [ "$(sed -n 1p "$T/prompt-set-fix")" = "Read $HOME/.claude/skills/poteto-mode/SKILL.md and follow it." ] &&
-    [ "$(grep -Fxc "Run only the tests that you add or change. The full test suite runs in a later stage." "$T/prompt-set-fix")" -eq 2 ] &&
-    [ "$(grep -Fxc "Keep your final message short: one line for each finding, on what you changed or why the finding is wrong." "$T/prompt-set-fix")" -eq 2 ] &&
-    ! grep -q "poteto-mode" "$T/prompt-01-build"
+check "builds and fixes use Poteto workers with approved scope" '
+  (for p in "$T/prompt-set-fix" "$T/prompt-01-build"; do
+    grep -qF "$HOME/.claude/skills/poteto-mode/worker.md" "$p" &&
+    grep -qF "$HOME/.claude/skills/poteto-mode/SKILL.md" "$p" &&
+    grep -qF "Approved fixture" "$p" || exit 1
+  done)
 '
 check "every builder session compacts at 200k tokens" '
   [ "$(sort -u "$T/compact.log")" = 200000 ] && ! grep "^codex " "$T/cli.log" | grep -vq "model_auto_compact_token_limit=200000"
@@ -724,7 +786,7 @@ rm -f "$E/sessions/set"
 RV="feat-scope/$M/3=FINDINGS" run
 check "a retry with no saved set session gives the new fix session the earlier rounds" '
   [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] &&
-    grep -qF "Earlier rounds: $E/logs/set-lenses/000001/r1-code-review.md, $E/logs/set-lenses/000001/fix.md." "$T/prompt-set-fix"
+    grep -qF "Compare the reports and replies in $E/logs" "$T/prompt-set-fix"
 '
 
 setup; FAKE=verifyfail RV="feat-performance/$M/1=FINDINGS" run
@@ -777,9 +839,9 @@ setup; BUILDER=claude:builder-test:low REVIEWER=claude:reviewer-test:high DESIGN
 check "role overrides choose the CLI, model and effort" "grep -q 'codex.*-m judge-test.*model_reasoning_effort=\"high\"' $T/cli.log && grep -q 'codex.*-m design-test.*model_reasoning_effort=\"medium\"' $T/cli.log && grep -q 'claude.*--model builder-test --effort low' $T/cli.log && grep -q 'claude.*--model reviewer-test --effort high' $T/cli.log && [ \"\$(st 01)\" = done ]"
 check "the builder resolves the merge conflict and tests only the conflicted files" "grep -q 'claude.*--model builder-test --effort low' $T/cli.log && grep -qF 'Run only the tests for the files that had conflicts.' $T/prompt-set-merge"
 check "the set session starts at a conflict with main and runs the proof" '
-  id="$(cat "$E/sessions/set")" && [ "$(grep " set$" "$T/sessions.log")" = "$(printf -- "--session-id %s set\n--resume %s set" "$id" "$id")" ]
+  id="$(cat "$E/sessions/set")" && [ "$(grep " set$" "$T/sessions.log")" = "$(printf -- "--resume %s set\n--resume %s set" "$id" "$id")" ]
 '
-check "a Claude reviewer gets skill file paths" "grep -qF '$HOME/.claude/skills/code-review/SKILL.md' $T/prompt-feat-scope && grep -qF 'the thermo-nuclear-code-quality-review skill' $T/prompt-feat-quality"
+check "a Claude reviewer gets skill file paths" "grep -qF '$HOME/.claude/skills/code-review/SKILL.md' $T/prompt-feat-scope && grep -qF 'thermo-nuclear-code-quality-review/SKILL.md' $T/prompt-feat-quality"
 setup; BUILDER=codex:builder-test:low RV="feat-scope/$M/1=FINDINGS feat-scope/$M/2=FINDINGS" run
 check "a Codex builder session is resumed for a fix" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] && id="$(cat "$E/sessions/set")" && [ "${id#codex-}" != "$id" ] &&
@@ -851,7 +913,7 @@ echo "== worktree creation fails"; setup; git worktree add -q -b ticket/feat-01 
 check "failure keeps git's output in a log named by the snapshot" "[ $rc -ne 0 ] && [ -s \"\$(jq -r '.\"01\".log' $E/stage.json)\" ]"
 
 echo "== two ticket sets at once"; setup
-mkdir -p .scratch/other/issues; echo spec >.scratch/other/spec.md
+mkdir -p .scratch/other/issues; echo spec >.scratch/other/spec.md; cp .scratch/feat/{scope.md,approved-scope} .scratch/other/
 printf '# 01: o\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/other/issues/01-o.md
 git add -A; git commit -qm other; git branch ticket/feat-01
 run .scratch/other
@@ -873,20 +935,20 @@ check "the proof worker tests before the judge receives the two-worker foregroun
   [ "$(wc -l <"$T/prove.log")" -eq 1 ] &&
   [ "$(wc -l <"$T/full-test.log")" -eq 1 ] &&
   cmp -s "$T/full-test.log" "$T/interrogate.log" &&
-  grep -qFx "Prove the ticket set on a real instance with the verify skill at .claude/skills/v/SKILL.md, run from this worktree. Run .claude/skills/v/verify.sh test one time, in full. If anything fails, fix it, then prove it again. The spec is $S/spec.md and the tickets are in $S/issues. Do not deploy, release or push." "$T/prompt-set-proof" &&
+  grep -qF ".claude/skills/v/verify.sh test in full" "$T/prompt-set-proof" &&
+  grep -qF "performance-optimization/SKILL.md" "$T/prompt-set-proof" &&
   grep -qFx "Read $HOME/.claude/skills/interrogate/SKILL.md and follow it. It uses $HOME/.claude/skills/arena/SKILL.md." "$T/prompt-set-interrogate" &&
-  grep -qFx "Scope: git diff main...HEAD. Intent: the spec $S/spec.md and the tickets in $S/issues. Ask no question." "$T/prompt-set-interrogate" &&
-  [ "$(sed -n 3p "$T/prompt-set-interrogate")" = "Reviewers: two seats. Ignore every pstack models rule file. Start both seats in one foreground command and wait for them. The command for one seat is: codex exec --dangerously-bypass-approvals-and-sandbox -m gpt-6.1-sol -c model_auto_compact_token_limit=200000 -c model_reasoning_effort=\\\"medium\\\" -C <seat worktree> -o <seat report> - < <seat prompt> > <seat log> 2>&1" ] &&
-  grep -qFx "VERDICT: CLEAN means that you keep no finding." "$T/prompt-set-interrogate" &&
+  grep -qF "git diff main...HEAD" "$T/prompt-set-interrogate" &&
+  grep -qF "The command for one seat is: codex exec" "$T/prompt-set-interrogate" &&
+  grep -qF "$E/logs/set-proof/*/interrogate.md" "$T/prompt-set-interrogate" &&
   grep -q "^claude .*--model claude-opus-5-5 --effort medium" "$T/cli.log" &&
-  [ "$(wc -l <"$T/prompt-set-interrogate")" -eq 6 ] &&
   [ "$(tail -n 1 "$T/prompt-set-interrogate")" = "Change no file in this worktree. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS." ]
 '
 
 setup; INTERROGATE=findings run
 check "a kept finding reaches the fixer directly and its report lands with the clean report" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
-  grep -qFx "Fix every finding in the Findings section of $E/logs/set-proof/000001/interrogate.md. The tickets are in $S/issues and the spec is $S/spec.md. A finding that came back was not fixed at its cause: fix the cause." "$T/prompt-set-fix" &&
+  grep -qFx "Fix every required finding in $E/logs/set-proof/000001/interrogate.md." "$T/prompt-set-fix" &&
   [ "$(cat "$T/proj/proof-output.txt")" = fixed ] &&
   grep -qFx "Verified defect: missing output." "$T/proj/$S/interrogate/000001.md" &&
   grep -qFx "The second seat could not reproduce the issue." "$T/proj/$S/interrogate/000001.md" &&
@@ -915,7 +977,7 @@ check "a verification commit returns to every lens before interrogate, and the l
   passed="$(sed -n 1p "$T/head-feat-scope")" &&
   for skill in scope defects quality performance; do
     [ "$(grep -c "to review git diff main\.\.\.HEAD\." "$T/prompt-feat-$skill")" -eq 1 ] &&
-    grep -qF "to review git diff $passed..HEAD. The review of the change up to $passed passed: do not review it again. A defect in this diff, or one that it makes, is a required finding. Any other new finding is optional. The spec is $S/spec.md and the tickets are in $S/issues. Earlier rounds: none." "$T/prompt-feat-$skill" || exit 1
+    grep -qF "to review git diff $passed..HEAD." "$T/prompt-feat-$skill" || exit 1
   done &&
   [ "$(jq -rs "map(select(.ticket == \"set\" and .stage == \"lenses\" and .outcome == \"clean\") | .round) | join(\" \")" "$E/timeline.jsonl")" = "1 2" ]
 '
@@ -1001,11 +1063,11 @@ echo "== retro and correct"
 setup; run
 check "retro with no issues skips correct and writes an empty report" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] && [ "$(wc -l <"$T/retro.log")" -eq 1 ] && [ ! -e "$T/correct.log" ] &&
-  [ "$(jq -c . "$E/improvements.json")" = "{\"issues\":[],\"fixes\":[],\"not_applied\":[]}" ] &&
+  [ "$(jq -c . "$E/improvements.json")" = "{\"verification\":\"current\",\"issues\":[],\"fixes\":[],\"not_applied\":[]}" ] &&
   [ "$(jq -rs "map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "lenses:clean proof:passed retro:passed correct:skipped land:passed" ]
 '
 check "the retro prompt names the skill, every session of the set and the output file" '
-  [ "$(sed -n 1p "$T/prompt-set-retro")" = "Read $HOME/.claude/skills/retro/SKILL.md and follow it. The session to review is this factory run of the ticket set $S, with every earlier run of it. Its sessions are the agent logs under $E/logs: each .log file is a full transcript, and each .sessions file lists Codex rollout files of more sessions. The rest of $E is evidence too: timeline.jsonl, the lens reports, the fix replies and the interrogate reports. The spec is $S/spec.md and the tickets are in $S/issues. Ask no question." ] &&
+  grep -qF "$HOME/.claude/skills/retro/SKILL.md" "$T/prompt-set-retro" && grep -qF "$E/logs" "$T/prompt-set-retro" &&
   grep -qF "Write the issues that you present to $E/logs/set-retro/issues.json as JSON:" "$T/prompt-set-retro"
 '
 
@@ -1020,14 +1082,14 @@ check "the report lists the issues, the fix with its commit and level, and the i
   jq -e --arg c "$fix_commit" "(.issues | map(.id)) == [\"R1\", \"R2\"] and .fixes == [{issues: [\"R1\"], level: \"lint\", summary: \"Lint rule bans sleep in tests\", commit: \$c}] and .not_applied == [{issues: [\"R2\"], reason: \"In the global AGENTS.md, outside this repo\"}]" "$E/improvements.json" >/dev/null
 '
 check "the correct commit gets a lens check and a new proof with the report as its intent before the landing" '
-  intent="The commits named under fixes in $E/improvements.json come from the correct stage, which fixed repeated mistakes of this run: their intent is in that report." &&
+  intent="The commits named under fixes in $E/improvements.json"
   grep -qF "to review git diff $passed..HEAD." "$T/prompt-feat-scope" && grep -qF "$intent" "$T/prompt-feat-scope" &&
   [ "$(wc -l <"$T/interrogate.log")" -eq 2 ] && [ "$(tail -n 1 "$T/interrogate.log")" = "$(git -C "$T/proj" rev-parse main^)" ] &&
   [ "$(grep -cF "$intent" "$T/prompt-set-interrogate")" -eq 1 ] &&
   [ "$(jq -rs "map(select(.ticket == \"set\" and .outcome != \"started\") | .stage + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "lenses:clean proof:passed retro:passed correct:passed lenses:clean proof:passed land:passed" ]
 '
 check "the correct prompt names the skill, the issues, the limits and the output file" '
-  [ "$(sed -n 1p "$T/prompt-set-correct")" = "Read $HOME/.claude/skills/correct/SKILL.md and follow it. The mistake classes are the issues in $E/logs/set-retro/issues.json: a retro of this factory run found them. Act only on issues in this repository, and list the others as not applied. Add no exception that needs a human'"'"'s approval: list that issue as not applied, with the reason. The spec is $S/spec.md and the tickets are in $S/issues. Ask no question." ] &&
+  grep -qF "$HOME/.claude/skills/correct/SKILL.md" "$T/prompt-set-correct" && grep -qF "maintain-verification-skill" "$T/prompt-set-correct" &&
   grep -qF "Write the outcome of each issue to $E/logs/set-correct/outcomes.json as JSON:" "$T/prompt-set-correct"
 '
 
@@ -1120,7 +1182,7 @@ check "a set stopped in the lens stage by an older factory resumes with every le
   [ "$retry_rc" -eq 0 ] && [ "$rc" -eq 0 ] && [ "$(st 01)$(st 02)" = donedone ] &&
     [ "$(jq -rs "map(select(.ticket == \"set\" and .stage == \"lenses\" and .outcome != \"started\") | (.round|tostring) + \":\" + .outcome) | join(\" \")" "$E/timeline.jsonl")" = "1:failed 2:clean" ] &&
     [ "$(ls "$E/logs/set-lenses/000002" | grep -c "^r2-.*\.md$")" -eq 5 ] &&
-    grep -qFx "Use the code-review skill to review git diff main...HEAD. Report on the code that the diff changes and on behaviour that the spec requires. The spec is $S/spec.md and the tickets are in $S/issues. Earlier rounds: $old_round/r1-principle-test-behavior-not-implementation.md." "$T/prompt-feat-scope"
+    grep -qFx "Earlier rounds: $old_round/r1-principle-test-behavior-not-implementation.md." "$T/prompt-feat-scope"
 '
 setup; sed_in .claude/skills/v/verify.sh 's/\[ ! -f bad \]/[ ! -f bad ] \&\& { [ -z "${MAINFAIL:-}" ] || [ -z "$landed" ]; }/'; git add -A; git commit -qm mainfail
 MAINFAIL=1 run
@@ -1128,7 +1190,7 @@ MAINFAIL=1 run
 check "retry clears the halt and updates the stopped run state" "[ $retry_rc -eq 0 ] && [ ! -f $E/halt ] && [ \"\$(jq -r .halted $E/run.json)\" = false ]"
 run
 check "retry after fast-forward does not rebuild" "[ $rc -eq 0 ] && [ \"\$(st 01)\" = done ] && [ \$(git -C $T/proj log --format=%s | grep -c '^Build$') = 2 ]"
-setup; mkdir -p .scratch/other/issues; echo spec >.scratch/other/spec.md
+setup; mkdir -p .scratch/other/issues; echo spec >.scratch/other/spec.md; cp .scratch/feat/{scope.md,approved-scope} .scratch/other/
 printf '# 01: o\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/other/issues/01-o.md
 git add -A; git commit -qm other; mkdir -p "$E"; printf "*\n" >"$E/.gitignore"; exec 7>"$E/merge.lock"; flock -x 7
 run .scratch/other
@@ -1170,7 +1232,7 @@ run
 check "the backend commit that the spec names goes to the verify skill and status" "[ \"\$(cat $T/backend-commits)\" = dbb9a47 ] && grep -qx 'backend commit: dbb9a47' $T/status.log && [ \"\$(jq -r .backend_commit $E/run.json)\" = dbb9a47 ]"
 
 blocked_setup
-git init -q -b main "$T/backend" && git -C "$T/backend" commit -q --allow-empty -m one
+git init -q -b main "$T/backend" && git -C "$T/backend" config user.email fixture@example.invalid && git -C "$T/backend" config user.name Fixture && git -C "$T/backend" commit -q --allow-empty -m one
 pinned="$(git -C "$T/backend" rev-parse main)"
 echo "BACKEND_REPO=$T/backend" >>.factory.env; git add -A; git commit -qm backend
 run
@@ -1184,7 +1246,7 @@ rm -rf "$T/backend"
 
 echo "== concurrent ticket sets protect main"
 setup; rm -f "$T/verified-feat" "$T/verified-other" "$T/main-check" "$T/release-main" "$T/feat.rc" "$T/other.rc"
-mkdir -p .scratch/other/issues; echo spec >.scratch/other/spec.md
+mkdir -p .scratch/other/issues; echo spec >.scratch/other/spec.md; cp .scratch/feat/{scope.md,approved-scope} .scratch/other/
 printf '# 01: o\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n' >.scratch/other/issues/01-o.md
 insert_at .claude/skills/v/verify.sh 3 'if [ -n "${TWOSETS:-}" ] && [ -n "$landed" ]; then touch "$FAKE_STATE/main-check"; while [ ! -e "$FAKE_STATE/release-main" ]; do sleep 0.05; done; fi'
 git add -A; git commit -qm other

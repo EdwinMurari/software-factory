@@ -5,7 +5,7 @@ The factory builds an approved ticket set without the user. Upstream skills make
 ## Language
 
 **Ticket set**:
-The spec and its tickets for one feature, as `to-tickets` wrote them. The factory's unit of input.
+The approved brief, its receipt, the spec and its tickets for one feature, as `to-tickets` wrote them. The factory's unit of input.
 _Avoid_: Plan, backlog
 
 **Ticket**:
@@ -29,8 +29,8 @@ A read-only review of the full ticket set diff from `main`, using one skill. The
 **Lens round**:
 All five lenses review the same integration commit in parallel. If a lens reports a required finding, the set's builder session commits the fixes, and the lenses with a required finding check their findings and the fix. Only the first round reviews the whole change. The set proceeds to final proof when a round has no required finding.
 
-**Worker**:
-The model role that builds, reviews, fixes, verifies the set and runs interrogate seats.
+**Builder**:
+One Poteto session per set. It builds ready tickets in order, fixes findings, resolves conflicts, proves the change and applies local corrections. Independent reviewers start fresh.
 
 **Judge**:
 The model role that runs the interrogate parent. A builder session resolves merge conflicts.
@@ -44,17 +44,17 @@ Bringing the whole integration branch onto local `main` after the lenses and fin
 _Avoid_: Delivery, integration, merge
 
 **Final proof**:
-The worker runs the full test suite and uses the project's verify skill. The judge runs `interrogate` with two worker seats. Kept findings go straight to the set's builder session. If either worker commits a change, the lenses review the diff of that change before the set can land.
+The builder measures affected workloads and runs the full test suite and uses the project's verify skill. The judge runs `interrogate` with two worker seats. Kept findings go straight to the set's builder session. If the builder commits a change, the lenses review the diff of that change before the set can land.
 
 **Verification**:
 Proof of the ticket set's behaviour on the integration branch, on a real running instance, through the project's verify skill. Every project has one.
 _Avoid_: Acceptance check
 
 **Retro**:
-The set stage after the final proof first passes. A read-only builder session uses the `retro` skill on every session of the set and lists the issues it found.
+The set stage after the final proof first passes. An independent reviewer uses `retro` to assess the run, check verification coverage and identify each issue’s owner.
 
 **Correct**:
-The set stage after retro. A fresh builder session uses the `correct` skill to fix each retro issue in this repository, with one commit for each class. Its commits go through the lenses and the final proof before the set lands.
+The set stage after retro. The same builder session uses the `correct` skill to address local issues and maintain verification coverage, with one commit for each class. Its commits go through the lenses and the final proof before the set lands.
 
 **Improvement report**:
 `factory/improvements.json`: the retro issues, the fixes by correct with their commits, and the issues not applied. The factory checks it, and the run viewer shows it.

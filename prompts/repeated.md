@@ -1,0 +1,1 @@
+The report matches a previous failed review. Compare {{previous}} and the builder's reply with the current behaviour. Reproduce the cause before editing. State why the previous fix failed and what evidence distinguishes this fix. If you cannot establish a cause, end with BLOCKED: <missing evidence>.

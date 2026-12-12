@@ -38,7 +38,7 @@ AGENT_MEMORY_MAX=8G                          # optional
 
 The memory cap needs a systemd user manager and cgroup v2. Each agent then runs in its own scope with swap off. If `systemd-run` is missing, the factory logs one message and runs with no cap.
 
-When a verify skill command cannot start what it needs, such as a pinned backend instance, it exits with code `75` and prints the exact reason as its last line. The builder then ends its proof with the line `BLOCKED: <reason>`. The factory records the set as `blocked` with that reason. A blocked set counts no lens round and starts no fix. `factory status` shows `set: blocked at proof: <reason>` and exits 1. After you fix the environment, `factory retry .scratch/<feature> set` resumes the set at the proof.
+When a verify skill command cannot start what it needs, such as a pinned backend instance, it exits with code `75` and prints the exact reason as its last line. The builder then ends its proof with the line `BLOCKED: <reason>`. The factory records the set as `blocked` with that reason. A blocked set counts no lens round and starts no fix. `factory status` shows `set: blocked at proof: <reason>` and exits 1. After you fix the environment, clear the block with `factory retry .scratch/<feature> set` and restart the run as shown below.
 
 A project with a backend names its backend checkout in `.factory.env`:
 
@@ -57,10 +57,11 @@ tmux new-session -d -s factory-<feature> 'factory run .scratch/<feature>'
 factory status .scratch/<feature>
 ```
 
-Follow the run in the viewer or with `factory status`. After you fix a failure, retry the failed tickets, or `set` for a failed set stage:
+Follow the run in the viewer or with `factory status`. After fixing the cause, use `retry` to clear only the affected tickets or `set`. Then restart the run to resume work.
 
 ```sh
 factory retry .scratch/<feature> <id>|set...
+tmux new-session -d -s factory-<feature> 'factory run .scratch/<feature>'
 ```
 
 **Claude usage limit:** a Claude agent that stops on the usage limit does not fail. The factory reads the reset time from the agent's `rate_limit_event`, waits until 2 minutes after it, and resumes the same session. While it waits, no new job or Claude agent starts, so a parallel job does not hit the same limit. `factory status` shows the reset time. After 3 waits in one agent call, the stage fails. Set `LIMIT_MARGIN_SECS` and `LIMIT_MAX_WAITS` to change the margin and the cap. A Codex agent is not covered: its limit fails the stage.

@@ -227,6 +227,10 @@ result="$(run_fake() {
   case "$p" in
   *"Implement the ticket"*|*"to build the ticket"*)
     [ "${CRASH_TICKET:-}" != "${PWD##*/}" ] || exit 3
+    if [ "${FAKE:-}" = partial ]; then
+      touch partial && git add partial && git commit -qm Partial || exit 1
+      echo "BLOCKED: missing decision"; return
+    fi
     ls built-*.txt >"$FAKE_STATE/seen-${PWD##*/}" 2>/dev/null
     [ "${FAKE:-}" != pairconflict ] || { echo "${PWD##*/}" >shared.txt; }
     if [ "${FAKE:-}" = combo ]; then case "${PWD##*/}" in 01) touch half-a ;; 02) touch half-b ;; esac; fi
@@ -281,7 +285,8 @@ result="$(run_fake() {
     if [ "${FAKE:-}" = switchmain ]; then git -C "$FAKE_MAIN" switch -qc side || exit 1; fi
     [ "${REQUIRE_MAIN:-}" != 1 ] || [ -f main-change ] || exit 1 ;;
   *"Resolve the merge conflicts"*)
-    git checkout --theirs shared.txt && git add shared.txt && git commit -qm Merge ;;
+    git checkout --theirs shared.txt && git add shared.txt && git commit -qm Merge || exit 1
+    if [ "${BLOCK_MERGE:-}" = 1 ]; then echo "BLOCKED: conflicting defaults"; return; fi ;;
   *) echo "unexpected prompt" >&2; exit 1 ;;
 esac
   if [ "$kind" = proof ] && [ -z "${NO_PERF:-}" ]; then echo "${PERF_RESULT:-PERFORMANCE: unaffected fixture has no workload}"; else echo ok; fi
@@ -1157,6 +1162,20 @@ check "failed main check keeps its specific failure reason" "[ \"\$(jq -r '.set.
 run
 check "halt prevents later landing" "[ $rc -ne 0 ] && grep -q halted $T/run.log && [ \"\$(st 02)\" = ready-for-agent ]"
 echo "== resume and retry"
+setup; FAKE=partial run
+check "a partial commit leaves the build blocked" '[ "$rc" -ne 0 ] && grep -q "missing decision" "$E/stage.json" && [ ! -f partial ]'
+"${F[@]}" retry "$S" 01; run
+check "retry returns partial work to the same builder before landing" '
+  [ "$rc" -eq 0 ] && [ -f partial ] && [ -f built-01.txt ] &&
+  grep -qx -- "--resume $(cat "$E/sessions/set") 01" "$T/sessions.log"
+'
+setup; FAKE=conflict BLOCK_MERGE=1 run
+check "a blocked merge commit is rolled back before proof" '
+  [ "$rc" -ne 0 ] && grep -q "conflicting defaults" "$E/stage.json" &&
+  ! git merge-base --is-ancestor main integration/feat && [ ! -e "$T/prove.log" ]
+'
+"${F[@]}" retry "$S" set; run
+check "the resumed builder resolves the conflict before landing" '[ "$rc" -eq 0 ] && [ "$(st 01)" = done ] && [ -f main-change ]'
 setup; FAIL_MERGE_CHECK=1 run
 (cd "$T/proj" && "${F[@]}" retry "$S" 01); retry_rc=$?
 run

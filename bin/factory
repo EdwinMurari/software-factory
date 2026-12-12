@@ -320,6 +320,14 @@ settled() {
 }
 
 
+run_builder() {
+  local id=$1 stage=$2 round=$3 wt=$4 logp=$5 who=$6 rc=0 last
+  agent "$BUILDER" "$wt" "$logp" "$EVIDENCE/sessions/set" || rc=$?
+  last="$(tail -n 1 "$logp.md" 2>/dev/null || true)"
+  if [[ "$last" == "BLOCKED: "?* ]]; then block "$id" "$stage" "${last#BLOCKED: }" "$logp.md" "$round"; return 1; fi
+  [ "$rc" -eq 0 ] || { fail "$id" "$stage" "$who exited non-zero" "$logp.log" "$round"; return 1; }
+}
+
 # write_step ID STAGE TASK [ROUND] [LOG]: run the builder session for the whole set, to build or to fix a round,
 # and check its worktree. STEP_LOG is the log prefix that it used.
 write_step() {
@@ -327,12 +335,8 @@ write_step() {
   [ "$round" -eq 0 ] || { logp+="-r$round-fix"; who=fixer; }
   logp="$(fresh_log "${5:-$logp}")"; STEP_LOG=$logp
   before="$(git -C "$WORK/$id" rev-parse HEAD)"
-  local rc=0 last
   [ -n "$3" ] && prompt="$(builder_prompt "$WORK/$id" "$(branch_of "$id")" "$3")" || return 1
-  agent "$BUILDER" "$WORK/$id" "$logp" "$EVIDENCE/sessions/set" <<<"$prompt" || rc=$?
-  last="$(tail -n 1 "$logp.md" 2>/dev/null || true)"
-  if [[ "$last" == "BLOCKED: "?* ]]; then block "$id" "$stage" "${last#BLOCKED: }" "$logp.md" "$round"; return 1; fi
-  [ "$rc" -eq 0 ] || { fail "$id" "$stage" "$who exited non-zero" "$logp.log" "$round"; return 1; }
+  run_builder "$id" "$stage" "$round" "$WORK/$id" "$logp" "$who" <<<"$prompt" || return 1
   settled "$id" "$stage" "$logp" "$round" || return 1
   if [ "$round" -ne 0 ] && [ "$(git -C "$WORK/$id" rev-parse HEAD)" = "$before" ]; then
     fail "$id" "$stage" "fixer made no commit" "$logp.log" "$round"; return 1
@@ -359,11 +363,16 @@ build() {
     fi
   fi
   [ -z "$(git -C "$wt" status --porcelain)" ] || { fail "$id" build "uncommitted or untracked files in $wt" "$(last_log "$EVIDENCE/logs/$id-build").log"; return 1; }
-  if [ "$(commits_ahead "$id")" -gt 0 ] || build_completed "$id"; then
+  # A stopped builder can leave partial commits. Only a passed marker proves completion.
+  if build_completed "$id"; then
     settled "$id" build "$EVIDENCE/logs/$id-build" 0 || return 1
     marker_passed "$id" build && return 0
     stage_start "$id" build || return 1
     mark_passed "$id" build && stage_end "$id" build; return
+  fi
+  # Check a pre-existing branch before handing it to the builder for the first time.
+  if [ ! -f "$EVIDENCE/logs/$id-build.log" ] && [ "$(commits_ahead "$id")" -gt 0 ]; then
+    settled "$id" build "$EVIDENCE/logs/$id-build" 0 || return 1
   fi
   stage_start "$id" build || return 1
   write_step "$id" build "$(render build tdd "$TDD_SKILL" ticket "$(rel_file "$id")")" || return 1
@@ -549,8 +558,10 @@ merge_in() {
         undo_merge "$before"; fail "$id" "$stage" "cannot merge $src" "$logp-git.log"; return 1
       fi
       local task prompt
-      task="$(render merge source "$src" branch "$INTEGRATION")" && prompt="$(builder_prompt "$wt" "$INTEGRATION" "$task")" || return 1
-      agent "$BUILDER" "$wt" "$logp" "$EVIDENCE/sessions/set" <<<"$prompt" || { undo_merge "$before"; fail "$id" "$stage" "builder exited non-zero" "$logp.log"; return 1; }
+      task="$(render merge source "$src" branch "$INTEGRATION")" && prompt="$(builder_prompt "$wt" "$INTEGRATION" "$task")" || {
+        undo_merge "$before"; fail "$id" "$stage" "cannot render merge prompt"; return 1
+      }
+      run_builder "$id" "$stage" 0 "$wt" "$logp" builder <<<"$prompt" || { undo_merge "$before"; return 1; }
     fi
   fi
   [ ! -e "$(git -C "$wt" rev-parse --path-format=absolute --git-path MERGE_HEAD)" ] \

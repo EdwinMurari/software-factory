@@ -6,7 +6,7 @@ The factory builds, reviews and verifies one approved ticket set, then lands it 
 
 ## 1. Approve the outcome
 
-The shared `software-factory` skill prepares the spec and tickets. The user sees the exact brief, including ticket order and verification. Only the brief can authorise behaviour. Resolve any conflict before starting.
+The shared `software-factory` skill prepares the spec and tickets. The user approves the outcome, boundaries and proof. The main agent owns the technical plan, ticket order and recovery unless the user specifies a constraint. Only the brief can authorise behaviour. Resolve any conflict before starting.
 
 After explicit agreement, run `factory approve .scratch/<feature>` on Berry. Commit `scope.md`, its `approved-scope` receipt, the spec and tickets together. The receipt records a content hash. It cannot authenticate who approved the brief. A changed brief or a legacy set without a receipt requires approval before running. The limit is 24 lines and 2,000 bytes.
 

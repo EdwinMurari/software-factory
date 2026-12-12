@@ -1,12 +1,12 @@
 # Approve the outcome
 
-Show the user the exact contents of `.scratch/<feature>/scope.md` in plain language. Replace the guidance below with specifics. Keep it within 24 lines and 2,000 bytes. Surface anything surprising, including defaults, costs, data changes and side effects. Split the work if it cannot fit.
+You are the main agent. Recommend one plan. Use the project, upstream skills and existing decisions to settle implementation details yourself. Own ticket breakdown, ordering, tests and recovery. Keep these details in the working plan unless they change what the user experiences.
 
-- **Result** — Who benefits and what changes for them?
-- **Visible changes** — What will happen, including failures and defaults?
-- **Excluded** — What stays untouched?
-- **Decisions** — Which trade-offs or permissions matter?
-- **Order** — List each ticket ID and its outcome in execution order.
-- **Proof** — How will we know it works? Which workloads could slow down?
+Show the user the exact contents of `.scratch/<feature>/scope.md`. Aim for four short lines in plain language. Never exceed 24 lines or 2,000 bytes.
 
-Resolve open decisions first. Ask the user to approve this exact scope and order. Never infer approval from a spec, a ticket or a previous run. Any material change requires a new decision.
+- **Result** — Who benefits and what will change, including consequential defaults and failure behaviour?
+- **Boundaries** — What stays untouched? Include meaningful costs, permissions, data effects and trade-offs.
+- **Proof** — How will you show the outcome works and catch regressions?
+- **Decision** — Only if needed, recommend one option and explain the consequence of choosing it.
+
+Ask once for approval of the outcome and boundaries. If the user already approved this exact brief, proceed. A spec, ticket or previous run cannot grant permission. Keep any user-specified sequencing constraint in the brief. Otherwise choose the order yourself.

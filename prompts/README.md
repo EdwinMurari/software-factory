@@ -1,6 +1,6 @@
 # Read the factory prompts
 
-Start with [what you approve](approval.md). That is the only document you need to read for each set. The spec and tickets can explain implementation details. They cannot add features.
+Start with [what you approve](approval.md). The main agent owns the plan, ticket order and recovery. You approve the outcome and boundaries once. The spec and tickets can explain implementation details. They cannot add features.
 
 | When | What the agent reads |
 | --- | --- |

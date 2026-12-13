@@ -84,7 +84,7 @@ fi
 p="$(cat)"
 # FAKE_LIMIT=N: the first N Claude calls in worktree 01 stop on the usage limit, which resets LIMIT_IN (default 1) s later.
 # The prompt that resumes the session after the reset continues the prompt that stopped.
-if [ "$cli" = claude ] && [ -n "${FAKE_LIMIT:-}" ] && [ "${PWD##*/}" = 01 ]; then
+if [ "$cli" = claude ] && [ -n "${FAKE_LIMIT:-}" ] && [ "${PWD##*/}" = "${LIMIT_TARGET:-01}" ]; then
   if [ "$p" = "The usage limit has reset. Continue the task from where you stopped." ]; then
     p="$(cat "$FAKE_STATE/limit-prompt")"; echo continued >>"$FAKE_STATE/limit.log"
   fi
@@ -100,7 +100,7 @@ if [ "$cli" = claude ] && [ -n "${FAKE_LIMIT:-}" ] && [ "${PWD##*/}" = 01 ]; the
 fi
 if [ "${FAKE_SEAT:-}" = 1 ]; then
   [ "$p" = "Review this seat" ] && [ "$(git -C "$dir" rev-parse --show-toplevel)" = "$dir" ] || exit 1
-  if [ "$cli" = codex ]; then printf 'seat report\n' >"$out"; else printf 'seat report\n'; fi
+  if [ "$cli" = codex ]; then printf 'seat report\n' >"$out"; else echo '{"type":"result","result":"seat report"}'; fi
   [ "${REQUIRE_SCOPE:-}" != 1 ] || printf 'seat\n' >>"$FAKE_STATE/scoped-agents"
   exit 0
 fi
@@ -119,28 +119,19 @@ esac
 [ "$kind" = lens ] || printf '%s\n' "$p" >>"$FAKE_STATE/prompt-${PWD##*/}-$kind"
 result="$(run_fake() {
   if [ "$kind" = interrogate ]; then
-    proof_dir="$(sed -n "s/^.*Put each seat's worktree under \(.*\), and its prompt, log and report under .*\. Write the output to .*$/\1/p" <<<"$p")"
-    seat_logs="$(sed -n "s/^.*Put each seat's worktree under .*, and its prompt, log and report under \(.*\)\. Write the output to .*$/\1/p" <<<"$p")"
+    proof_dir="$(sed -n 's/^.*detached worktree under \(.*\), runs the reviewer.*/\1/p' <<<"$p")"
+    seat_logs="$(sed -n 's/^.*prompt.md in \(.*\)\. The command creates.*/\1/p' <<<"$p")"
     [ -d "$seat_logs" ] || exit 1
     report="$(sed -n 's/^.*Write the output to \(.*\)\.$/\1/p' <<<"$p")"
     [ -n "$proof_dir" ] && [ -n "$report" ] || exit 1
     case "$proof_dir" in "$WORK_ROOT"/*/seats/??????) ;; *) exit 1 ;; esac
     seat="$(sed -n 's/^Reviewers: .*The command for one seat is: //p' <<<"$p")"
     [ -n "$seat" ] || exit 1
-    for name in "seat one" "seat two"; do
-      worktree="$proof_dir/$name"
-      git worktree add --quiet --detach "$worktree" HEAD || exit 1
-      printf 'Review this seat\n' >"$seat_logs/$name.prompt"
-      printf -v quoted_worktree '%q' "$worktree"
-      printf -v quoted_report '%q' "$seat_logs/$name.report"
-      printf -v quoted_log '%q' "$seat_logs/$name.log"
-      printf -v quoted_prompt '%q' "$seat_logs/$name.prompt"
-      command_line="${seat//<seat worktree>/$quoted_worktree}"
-      command_line="${command_line//<seat report>/$quoted_report}"
-      command_line="${command_line//<seat log>/$quoted_log}"
-      command_line="${command_line//<seat prompt>/$quoted_prompt}"
-      (cd "$worktree" && FAKE_SEAT=1 bash -c "$command_line") || exit 1
-      grep -qx 'seat report' "$seat_logs/$name.report" 2>/dev/null || grep -qx 'seat report' "$seat_logs/$name.log" || exit 1
+    for name in "seat-1" "seat-2"; do
+      if [ "${INTERROGATE:-}" = incomplete ] && [ "$name" = seat-2 ]; then break; fi
+      printf 'Review this seat\n' >"$seat_logs/$name.prompt.md"
+      FAKE_SEAT=1 bash -c "${seat//<number>/${name#seat-}}" || exit 1
+      grep -qx 'seat report' "$seat_logs/$name.md" || exit 1
     done
     if [ "${INTERROGATE:-}" = fail ] || { [ "${INTERROGATE:-}" = findings ] && [ ! -e "$FAKE_STATE/proof-fixed" ]; }; then
       printf '%s\n' "$proof_dir" >>"$FAKE_STATE/proof-seats"
@@ -266,7 +257,7 @@ result="$(run_fake() {
     echo built >"built-${PWD##*/}${SET_NAME:+-$SET_NAME}.txt"; [ "${FAKE:-}" = badcheck ] && touch bad; [ "${FAKE:-}" = breakverify ] && printf '#!/usr/bin/env bash\nexit 1\n' >"${BREAKPATH:-verify.sh}"; git add -A; git commit -qm Build ;;
   *"Fix every required finding in "*"/interrogate.md."*)
     [ -e "$FAKE_STATE/proof-seats" ] && seats="$(tail -n 1 "$FAKE_STATE/proof-seats")" &&
-      [ -d "$seats/seat one" ] && [ -d "$seats/seat two" ] || exit 1
+      [ -d "$seats/seat-1" ] && [ -d "$seats/seat-2" ] || exit 1
     echo fixed >proof-output.txt && git add proof-output.txt && git commit -qm 'Fix proved finding' || exit 1
     touch "$FAKE_STATE/proof-fixed" ;;
   *"Fix every required finding"*)
@@ -784,10 +775,14 @@ echo "== set fixes"
 setup; NO_COMPACT=1 run
 check "an unconfirmed checkpoint warns without repeating work or losing the builder" '
   [ "$rc" -eq 0 ] && grep -q "compaction unconfirmed" "$T/run.log" &&
+  grep -q "^provider=codex elapsed_ms=" "$E/logs/01-build.compact" &&
   [ "$(cut -d" " -f1 "$T/checkpoints" | sort -u)" = "$(cat "$E/sessions/set")" ] &&
   [ "$(wc -l <"$T/checkpoints")" -eq 3 ]
 '
 setup; BUILDER=claude:claude-opus-5-5:medium run
+check "the factory keeps nested agent tools out of its workers" '
+  ! grep "^claude " "$T/cli.log" | grep -vq -- "--disallowedTools Agent Task"
+'
 check "Claude compacts the same builder after each build and proof" '
   [ "$rc" -eq 0 ] && id="$(cat "$E/sessions/set")" &&
   [ "$(cat "$T/checkpoints")" = "$(printf "%s 01\n%s 02\n%s set" "$id" "$id" "$id")" ] &&
@@ -847,6 +842,21 @@ check "a retry with no saved set session gives the new fix session the earlier r
     grep -qF "Compare the reports and replies in $E/logs" "$T/prompt-set-fix"
 '
 
+for change in unchanged missing advanced; do
+  setup; RV="feat-scope/$M/1=FINDINGS feat-scope/$M/2=CRASH" run
+  # Simulate a stop between a checked fix and the next lens round.
+  rm -rf "$E/logs/set-lenses/000002"
+  expected=5
+  case "$change" in
+    unchanged) expected=1 ;;
+    missing) rm "$E/logs/set-lenses/000001/r1-performance-optimization."{log,md} ;;
+    advanced) echo advance >advanced; git add advanced; git commit -qm advance ;;
+  esac
+  "${F[@]}" retry "$S" set; run
+  check "retry with $change evidence schedules $expected lenses" '
+    [ "$rc" -eq 0 ] && [ "$(find "$E/logs/set-lenses/000002" -name "r2-*.md" | wc -l)" -eq "$expected" ]
+  '
+done
 setup; FAKE=verifyfail RV="feat-performance/$M/1=FINDINGS" run
 (cd "$T/proj" && "${F[@]}" retry "$S" set)
 (cd "$T/proj" && echo retry >retry.txt && git add retry.txt && git commit -qm "Advance main before retry")
@@ -997,7 +1007,7 @@ check "the proof worker tests before the judge receives the two-worker foregroun
   grep -qF "performance-optimization/SKILL.md" "$T/prompt-set-proof" &&
   grep -qFx "Read $HOME/.claude/skills/interrogate/SKILL.md and follow it. It uses $HOME/.claude/skills/arena/SKILL.md." "$T/prompt-set-interrogate" &&
   grep -qF "git diff main...HEAD" "$T/prompt-set-interrogate" &&
-  grep -qF "The command for one seat is: claude -p --output-format stream-json --verbose --model claude-opus-5-5 --effort medium" "$T/prompt-set-interrogate" &&
+  grep -qF "_seat " "$T/prompt-set-interrogate" &&
   grep -qF "$E/logs/set-proof/*/interrogate.md" "$T/prompt-set-interrogate" &&
   grep -q "^claude .*--model claude-opus-5-5 --effort medium" "$T/cli.log" &&
   [ "$(tail -n 1 "$T/prompt-set-interrogate")" = "Change no file in this worktree. End your final message with exactly one line: VERDICT: CLEAN or VERDICT: FINDINGS." ]
@@ -1058,7 +1068,7 @@ check "a failed parent leaves main alone and records failure at proof" '
   [ "$rc" -ne 0 ] && [ "$(st 01)" = ready-for-agent ] &&
   [ "$(git -C "$T/proj" rev-list --count main)" -eq 1 ] &&
   [ "$(jq -r .set.stage "$E/stage.json")" = proof ] &&
-  [ -d "$(cat "$T/proof-seats")/seat one" ]
+  [ -d "$(cat "$T/proof-seats")/seat-1" ]
 '
 (cd "$T/proj" && "${F[@]}" retry "$S" set); retry_rc=$?
 run
@@ -1067,6 +1077,14 @@ check "retry removes stranded seats and reuses verification of the same commit" 
   [ "$(wc -l <"$T/full-test.log")" -eq 1 ] &&
   [ "$(git -C "$T/proj" worktree list | wc -l)" -eq 1 ] &&
   [ "$(cat "$T/proof-seats")" = "$T/work/proj/feat/seats/000001" ] && [ ! -e "$T/work/proj/feat/seats" ]
+'
+setup; INTERROGATE=incomplete run
+check "a clean judge cannot land without both completed seats" '
+  [ "$rc" -ne 0 ] && grep -q "seat 2 did not complete" "$E/stage.json" && [ "$(st 01)" != done ]
+'
+setup; FAKE_LIMIT=1 LIMIT_TARGET=seat-1 LIMIT_MARGIN_SECS=0 LIMIT_IN=1 run
+check "a proof seat waits out Claude limits through the shared runner" '
+  [ "$rc" -eq 0 ] && grep -q limited "$T/limit.log" && [ -s "$E/logs/set-proof/000001/seats/seat-1.passed" ]
 '
 setup; INTERROGATE=missing run
 check "a clean verdict with no report leaves main unchanged" '
@@ -1094,7 +1112,15 @@ done
 
 echo "== every session stays findable"
 setup; FAKE=crash run; unset FAKE
+check "first nonzero exit retains the confirmed builder ID" '
+  [ "$rc" -ne 0 ] && grep -qx "session id: $(cat "$E/sessions/set")" "$E/logs/01-build.log"
+'
+rm -f "$E/sessions/set"
+echo "$E/logs/01-build.log" >"$E/sessions/set.pending"
 (cd "$T/proj" && "${F[@]}" retry "$S" 01); run
+check "a killed first turn recovers the session from its pending log" '
+  grep -qx -- "--resume $(sed -n "s/^session id: //p" "$E/logs/01-build.log") 01" "$T/sessions.log"
+'
 check "a retried build keeps the log of the first attempt" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] && [ -f "$E/logs/01-build.log" ] && [ -f "$E/logs/01-build-2.log" ] &&
   [ "$(cat "$E/logs/01-build-2.md")" = ok ]
@@ -1109,11 +1135,11 @@ check "a Codex agent gets a .sessions file with its rollout and its subagents, a
 '
 seats_dir="$E/logs/set-proof/000001/seats"
 check "each interrogate seat keeps its prompt, log, report and sessions after the proof removes its worktree" '
-  (for name in "seat one" "seat two"; do
-    [ -f "$seats_dir/$name.prompt" ] && [ -f "$seats_dir/$name.log" ] && grep -qx "seat report" "$seats_dir/$name.report" &&
+  (for name in "seat-1" "seat-2"; do
+    [ -f "$seats_dir/$name.prompt.md" ] && [ -f "$seats_dir/$name.log" ] && grep -qx "seat report" "$seats_dir/$name.md" &&
       [ "$(wc -l <"$seats_dir/$name.sessions")" -eq 3 ] || exit 1
   done) &&
-  [ ! -e "$T/work/proj/feat/seats" ] && [ -f "$E/logs/set-proof/000002/seats/seat one.log" ]
+  [ ! -e "$T/work/proj/feat/seats" ] && [ -f "$E/logs/set-proof/000002/seats/seat-1.log" ]
 '
 check "a second proof keeps the verify log of the first" '[ -f "$E/logs/set-proof.log" ] && [ -f "$E/logs/set-proof-2.log" ]'
 
@@ -1304,6 +1330,15 @@ run
 (cd "$T/proj" && "${F[@]}" status "$S") >"$T/status.log" 2>&1
 check "the backend commit that the spec names goes to the verify skill and status" "[ \"\$(cat $T/backend-commits)\" = dbb9a47 ] && grep -qx 'backend commit: dbb9a47' $T/status.log && [ \"\$(jq -r .backend_commit $E/run.json)\" = dbb9a47 ]"
 
+blocked_setup 'Backend commit: dbb9a47'
+touch "$T/env-ready"
+INTERROGATE=fail run
+echo 'Backend commit: a123456' >"$S/spec.md"
+git commit -qam 'Update backend pin'
+"${F[@]}" retry "$S" set; run
+check "a changed backend pin invalidates the earlier verification on retry" '
+  [ "$rc" -eq 0 ] && [ "$(cat "$T/backend-commits")" = "$(printf "dbb9a47\na123456")" ]
+'
 blocked_setup
 git init -q -b main "$T/backend" && git -C "$T/backend" config user.email fixture@example.invalid && git -C "$T/backend" config user.name Fixture && git -C "$T/backend" commit -q --allow-empty -m one
 pinned="$(git -C "$T/backend" rev-parse main)"

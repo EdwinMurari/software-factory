@@ -1,8 +1,8 @@
 Read {{interrogate}} and follow it. It uses {{arena}}.
 Scope: git diff main...HEAD. Intent: {{set}}/spec.md and {{set}}/issues within the approved scope.
-Reviewers: two seats. Use the factory's configured reviewer for both. Start both seats in one foreground command and wait for them. The command for one seat is: {{command}}
-Run each command from its own seat worktree.
-Put each seat's worktree under {{seats}}, and its prompt, log and report under {{dir}}/seats. Write the output to {{report}}.
+Reviewers: two seats. Start both seats in one foreground command and wait for them. The command for one seat is: {{command}}<number>
+For numbers 1 and 2, write seat-<number>.prompt.md in {{dir}}/seats. The command creates a detached worktree under {{seats}}, runs the reviewer and writes seat-<number>.md beside the prompt. Read both reports. If either command fails, stop and report the failure.
+Write the output to {{report}}.
 {{scope}}
 
 Pass the approved scope to both seats. Use {{logs}}/set-proof/*/interrogate.md and the corresponding fix.md replies as the record of prior decisions. Distinguish open questions, disputed findings and verified fixes. Check the latest proof and performance evidence under {{logs}}. Reproduce defects and look for regressions across related code. A missing required measurement or an unapproved change blocks landing.

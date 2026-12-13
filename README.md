@@ -74,7 +74,7 @@ One Poteto builder session works in ticket order, one ready ticket at a time. Ea
 
 ### Stage 2: review the set
 
-A lens is one read-only review of `git diff main...HEAD` with one skill. Five lenses run in parallel on the same commit.
+A lens is one read-only review of `git diff main...HEAD` with one skill. Five lenses run in parallel on the same commit. The factory disables native subagent tools so each reviewer covers its own skill without starting extra reviewers.
 
 | Lens | Skill | Role |
 | --- | --- | --- |
@@ -100,14 +100,14 @@ Rules for the loop:
 - **Later rounds are checks.** Only lenses with a required finding run. Each checks that its findings are fixed and that the fix added no defect. Reviewers also check related code. An identical report prompts a root-cause investigation.
 - The set fails after 15 rounds in one lens stage.
 - The round number is the folder number under `logs/set-lenses/`. It keeps counting across proofs and restarts.
-- A retry starts with a check of the last round. If that round has a missing report, all lenses review the whole diff again.
+- A retry narrows the review only after a completed round and a checked fix on the same revision. Missing reports or a changed integration branch send the change back to all five reviewers.
 - Reviewers start fresh. The same builder session compacts after each checked build, conflict resolution, fix, proof and correction. A clean ticket merge adds no conversation, so the build checkpoint covers it. Codex uses its app server and Claude uses `/compact`. Each request can consume quota. Check the stage’s `.compact` file for confirmation. On failure the runner warns and continues with automatic compaction, which defaults to 100k tokens during long stages.
 
 ### Stage 3: final proof and landing
 
 1. The builder runs the full test suite.
 2. The builder proves the set on a real instance with the project's verify skill. For affected workloads the builder measures baseline and candidate with the performance skill. A missing performance result or applicability decision fails proof. The judge checks the evidence.
-3. The judge runs `interrogate` with two reviewer seats. The builder fixes every finding that `interrogate` keeps.
+3. The judge runs `interrogate` with two reviewer seats. Both seats use the factory's quota recovery and memory settings. Both must return a report from a clean, detached worktree at the verified commit. The builder fixes every finding that `interrogate` keeps.
 4. Retro and correct run once (see below).
 5. The factory fast-forwards local `main`. One commit marks the tickets done and adds the interrogate reports, with the reasons for dropped findings.
 

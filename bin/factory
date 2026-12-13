@@ -39,7 +39,7 @@ load_prompts() {
   local root name
   FACTORY_BIN="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
   root="$FACTORY_BIN/../prompts"
-  for name in scope builder build fix repeated merge lens review delta recheck performance tests proof judge seat-codex seat-claude retro correct resume intent; do
+  for name in scope builder build fix repeated merge lens review delta recheck performance tests proof judge retro correct resume intent; do
     [ -s "$root/$name.md" ] || die "missing prompt $root/$name.md"
     TEMPLATES[$name]="$(<"$root/$name.md")"
   done
@@ -171,9 +171,9 @@ agent_command() {
   IFS=: read -r cli model effort <<<"$1"
   case "$cli" in
     claude) command_args=(claude -p --output-format stream-json --verbose --model "$model"
-      ${effort:+--effort "$effort"} --dangerously-skip-permissions) ;;
+      ${effort:+--effort "$effort"} --dangerously-skip-permissions --disallowedTools Agent Task) ;;
     codex) command_args=(codex exec --dangerously-bypass-approvals-and-sandbox -m "$model"
-      -c model_auto_compact_token_limit=100000 ${effort:+-c "model_reasoning_effort=\"$effort\""}) ;;
+      --disable multi_agent --disable multi_agent_v2 -c model_auto_compact_token_limit=100000 ${effort:+-c "model_reasoning_effort=\"$effort\""}) ;;
     *) return 1 ;;
   esac
   command_args=("${AGENT_SCOPE[@]}" "${command_args[@]}")
@@ -259,13 +259,35 @@ limit_wait() {
   sleep "$((t + LIMIT_MARGIN_SECS - $(date +%s)))" || true
 }
 
+# A killed first turn can leave only the CLI transcript. Recover the provider's
+# confirmed ID before launching another builder, even for a different ticket.
+builder_id() {
+  case "$1" in
+    codex) sed -n '/^session id: /{s/^session id: //p;q;}' "$2" ;;
+    claude) jq -Rrn 'first(inputs | fromjson? | objects | select(.type == "system" and .subtype == "init") | .session_id // empty)' "$2" ;;
+  esac
+}
+
 # agent ROLE DIR LOG [SESSION] <<<PROMPT: save the final message in LOG.md and full output in LOG.log. With SESSION,
 # the agent resumes the session whose id is in that file, or starts a session and saves its id there. A Codex agent
 # also gets LOG.sessions (see codex_sessions). A Claude agent waits out the usage limit (see limit_reset).
 agent() {
   local rc=0 argv=() session="" i
   agent_command "$1" argv || { echo "unknown agent CLI in role $1" >"$3.log"; return 1; }
-  [ -z "${4:-}" ] || session="$(cat "$4" 2>/dev/null)" || session=""
+  if [ -n "${4:-}" ]; then
+    if [ -s "$4" ]; then
+      session="$(cat "$4")" || return 1
+    elif [ -s "$4.pending" ]; then
+      local previous
+      read -r previous <"$4.pending" || return 1
+      if [ -s "$previous" ]; then session="$(builder_id "${1%%:*}" "$previous")" || return 1; fi
+    fi
+    if [ -n "$session" ]; then
+      [ -s "$4" ] || printf '%s\n' "$session" | atomic "$4" || return 1
+    else
+      printf '%s\n' "$3.log" | atomic "$4.pending" || return 1
+    fi
+  fi
   case "${1%%:*}" in
     claude)
       local base=("${argv[@]}") input from reset sid waits=0
@@ -298,12 +320,16 @@ agent() {
         (cd "$2" && "${argv[@]}" -o "$3.md" - >"$3.log" 2>&1 6>&- 7>&- 8>&-) || rc=$?
       else
         "${argv[@]}" -C "$2" -o "$3.md" - >"$3.log" 2>&1 6>&- 7>&- 8>&- || rc=$?
-        [ -z "${4:-}" ] || session="$(sed -n 's/^session id: //p' "$3.log" | head -n 1)"
+        [ -z "${4:-}" ] || session="$(builder_id codex "$3.log")"
       fi
       codex_sessions "$3.log" "$3.sessions" "$3.sessions" || true ;;
   esac
   if [ "$rc" -eq 0 ] && [ -n "${4:-}" ] && [ -z "$session" ]; then echo "missing builder session id" >>"$3.log"; return 1; fi
-  if [ "$rc" -eq 0 ] && [ -n "${4:-}" ] && [ -n "$session" ] && [ ! -s "$4" ]; then printf '%s\n' "$session" | atomic "$4"; fi
+  if [ -n "${4:-}" ] && [ ! -s "$4" ]; then
+    if [ "$rc" -ne 0 ]; then session="$(builder_id "${1%%:*}" "$3.log")" || return 1; fi
+    if [ -n "$session" ]; then printf '%s\n' "$session" | atomic "$4" || return 1; fi
+  fi
+  if [ -n "${4:-}" ] && [ -s "$4" ]; then rm -f "$4.pending"; fi
   return "$rc"
 }
 
@@ -512,22 +538,24 @@ read_step() {
   return "$rc"
 }
 
-# open_lenses PREFIX SKILLS...: set LENS_OPEN to the lenses with a required finding in the round at PREFIX, so a retry
-# continues with a check. A round with a missing or invalid report, or with a report of a lens that is not in SKILLS,
-# leaves LENS_OPEN empty, and every lens reviews the whole change.
+# Narrow a retry only after the full scheduled round and its fix succeeded.
 open_lenses() {
-  local prefix=$1 log lens rc
-  shift
-  LENS_OPEN=()
-  for log in "$prefix"-*.log; do
-    [ -f "$log" ] || continue
-    lens="${log#"$prefix"-}"; lens="${lens%.log}"
-    case "$lens" in fix*) continue ;; esac
-    rc=0; verdict "${log%.log}.md" || rc=$?
-    [ "$rc" -ne 0 ] || continue
-    if [ "$rc" -eq 1 ] || [[ " $* " != *" $lens "* ]]; then LENS_OPEN=(); return; fi
-    LENS_OPEN+=("$lens")
+  local dir=$1 prefix="$1/r$((10#${1##*/}))" lens rc base fixed
+  local expected=() open=()
+  [ -s "$dir/recheck" ] && [ -s "$dir/fix.md" ] || return 0
+  read -r -a expected <"$dir/recheck" || return 0
+  [ "${#expected[@]}" -ge 3 ] || return 0
+  base=${expected[0]}; fixed=${expected[1]}
+  [ "$(git -C "$WORK/set" rev-parse HEAD)" = "$fixed" ] || return 0
+  git -C "$WORK/set" merge-base --is-ancestor "$MERGED_MAIN" "$base" || return 0
+  for lens in "${expected[@]:2}"; do
+    [[ " ${LENS_SKILLS[*]} " == *" $lens "* ]] || return 0
+    [ -s "$prefix-$lens.log" ] || return 0
+    rc=0; verdict "$prefix-$lens.md" || rc=$?
+    case "$rc" in 1) return 0 ;; 2) open+=("$lens") ;; esac
   done
+  reviewed=$base
+  LENS_OPEN=("${open[@]}")
 }
 
 # ---- integration branch ----
@@ -617,7 +645,7 @@ lens_role() {
   esac
 }
 
-# lens_round ID STAGE ROUND LOG_PREFIX TASK SKILL...: one read-only reviewer for each SKILL, in parallel, in the
+# lens_round ID STAGE ROUND LOG_PREFIX TASK SKILL...: one parallel read-only reviewer per skill.
 # An entire round reads the same worktree. Collect all exits before checking its state or parsing verdicts.
 # Sets LENS_FINDINGS to the reports with findings and LENS_OPEN to their lenses.
 lens_round() {
@@ -701,7 +729,7 @@ fix_prompt() {
 
 set_lenses() {
   local attempt round rc findings="" logs_dir="" report earlier="" reviewed="" task passed
-  local prior=""
+  local prior="" scheduled
   local LENS_FINDINGS=() LENS_OPEN=()
   marker_passed set lenses && return 0
   # A retry keeps the earlier reports with findings and the fix reports.
@@ -713,7 +741,7 @@ set_lenses() {
     done
     [ ! -s "$logs_dir/fix.md" ] || earlier="${earlier:+$earlier, }$logs_dir/fix.md"
   done
-  [ ! -d "$logs_dir" ] || [ "$(cat "$logs_dir/scope" 2>/dev/null)" != "$APPROVED" ] || open_lenses "$logs_dir/r$((10#${logs_dir##*/}))" "${LENS_SKILLS[@]}"
+  [ ! -d "$logs_dir" ] || [ "$(cat "$logs_dir/scope" 2>/dev/null)" != "$APPROVED" ] || open_lenses "$logs_dir"
   for ((attempt = 1; attempt <= MAX_ROUNDS; attempt++)); do
     if [ "${#LENS_OPEN[@]}" -eq 0 ]; then
       LENS_OPEN=("${LENS_SKILLS[@]}")
@@ -736,6 +764,7 @@ set_lenses() {
     printf '%s\n' "$APPROVED" >"$logs_dir/scope" || return 1
     # The folder number counts every lens round of the set, across proofs and restarts.
     round=$((10#${logs_dir##*/}))
+    scheduled="${LENS_OPEN[*]}"
     stage_start set lenses "$round" \
       && lens_round set lenses "$round" "$logs_dir/r$round" "$task" "${LENS_OPEN[@]}" || return 1
     if [ "${#LENS_FINDINGS[@]}" -eq 0 ]; then
@@ -751,6 +780,7 @@ set_lenses() {
     reviewed="$(git -C "$WORK/set" rev-parse HEAD)" || return 1
     stage_start set fix "$round" || return 1
     write_step set fix "$(fix_prompt "$findings" "${LENS_FINDINGS[@]}")" "$round" "$logs_dir/fix" || return 1
+    printf '%s %s %s\n' "$reviewed" "$(git -C "$WORK/set" rev-parse HEAD)" "$scheduled" | atomic "$logs_dir/recheck" || return 1
     stage_end set fix passed "$round" || return 1
     earlier="${earlier:+$earlier, }$findings"
     [ ! -s "$logs_dir/fix.md" ] || earlier="$earlier, $logs_dir/fix.md"
@@ -770,9 +800,27 @@ clean_proof_seats() {
   if [ -d "$WORK/seats" ]; then rm -rf -- "$WORK/seats"; fi
 }
 
+# The judge prepares the prompts. Both seats use the normal agent runner so
+# quota recovery, memory limits and transcript collection work during proof.
+cmd_seat() {
+  [ "$#" -eq 6 ] && [[ "$6" =~ ^[12]$ ]] || die "invalid proof seat"
+  local MAIN=$1 EVIDENCE=${2%/logs/set-proof/*} wt="$3/seat-$6" prefix="$2/seats/seat-$6"
+  local FEATURE=${EVIDENCE%/factory}
+  FEATURE=${FEATURE##*/}
+  load_prompts
+  LIMIT_RESUME=${TEMPLATES[resume]}
+  configure_agent_scope
+  [ -s "$prefix.prompt.md" ] || die "missing prompt for seat $6"
+  [ ! -e "$prefix.log" ] || die "seat $6 already started"
+  git -C "$MAIN" worktree add -q --detach "$wt" "$5" || die "cannot create worktree for seat $6"
+  agent "$4" "$wt" "$prefix" <"$prefix.prompt.md" || die "seat $6 failed"
+  [ -s "$prefix.md" ] && worktree_unchanged "$wt" "$5" "" || die "missing report or changed worktree for seat $6"
+  printf '%s\n' "$5" | atomic "$prefix.passed"
+}
+
 # Return 2 when a proof commit needs a new lens round.
 set_proof() {
-  local round=$1 dir seats report rc=0 seat_command seat_instructions prompt argv=()
+  local round=$1 dir seats report rc=0 seat_command prompt head n
   marker_passed set proof && return 0
   stage_start set proof || return 1
   clean_proof_seats || { fail set proof "cannot remove earlier interrogate seat worktrees"; return 1; }
@@ -793,20 +841,18 @@ set_proof() {
   dir="$(report_dir set-proof interrogate)" || return 1
   seats="$WORK/seats/${dir##*/}"
   # Seat worktrees are removed after the proof. The seats' prompts, logs and reports stay in the evidence for retro.
-  mkdir -p "$seats" "$dir/seats" && : >"$dir/seats/.started" || return 1
+  mkdir -p "$seats" "$dir/seats" || return 1
   report="$dir/report.md"
-  agent_command "$REVIEWER" argv || return 1
-  printf -v seat_command '%q ' "${argv[@]}"
-  seat_instructions="$(render "seat-${REVIEWER%%:*}" command "$seat_command")" || return 1
-  prompt="$(render judge interrogate "$INTERROGATE_SKILL" arena "$ARENA_SKILL" command "$seat_instructions" seats "$seats" dir "$dir" report "$report" scope "$SCOPE$(correct_intent)")" || return 1
+  head="$(git -C "$WORK/set" rev-parse HEAD)" || return 1
+  printf -v seat_command '%q ' bash "$FACTORY_BIN/factory" _seat "$MAIN" "$dir" "$seats" "$REVIEWER" "$head"
+  prompt="$(render judge interrogate "$INTERROGATE_SKILL" arena "$ARENA_SKILL" command "$seat_command" seats "$seats" dir "$dir" report "$report" scope "$SCOPE$(correct_intent)")" || return 1
   read_step set proof "$JUDGE" "$dir/judge" 0 <<<"$prompt" || rc=$?
-  local seat_log
-  for seat_log in "$dir/seats/"*; do
-    [ -f "$seat_log" ] && [ "${seat_log%.sessions}" = "$seat_log" ] || continue
-    grep -q '^session id: ' "$seat_log" 2>/dev/null || continue
-    codex_sessions "$seat_log" "$dir/seats/.started" "${seat_log%.log}.sessions" || true
-  done
   [ "$rc" -ne 1 ] || return 1
+  for n in 1 2; do
+    [ -s "$dir/seats/seat-$n.md" ] && [ "$(cat "$dir/seats/seat-$n.passed" 2>/dev/null)" = "$head" ] ||
+      { fail set proof "seat $n did not complete on the verified commit" "$dir/judge.log"; return 1; }
+  done
+  if grep -qx 'VERDICT: NITS' "$dir/judge.md"; then fail set proof "invalid judge verdict" "$dir/judge.md"; return 1; fi
   [ -s "$report" ] && mv -- "$report" "$dir/interrogate.md" \
     || { fail set proof "interrogate did not write a report" "$dir/judge.log"; return 1; }
   report="$dir/interrogate.md"
@@ -847,6 +893,7 @@ correct_intent() {
 
 # A JSON id, summary or reason is one line of 1 to 120 characters.
 JQ_LINE='def line: type == "string" and length > 0 and length <= 120 and (test("[\r\n]") | not);'
+JQ_EXTERNAL='def external: .owner != "project" and .owner != "verification";'
 
 # issues_error FILE: the first rule that the retro issues file breaks, or nothing.
 # jq reads an empty file as no value at all, so each check reads the whole file (-s) and wants exactly one object.
@@ -868,12 +915,12 @@ issues_error() {
 # outcomes_error FILE ISSUES COMMITS: the first rule that the correct outcomes file breaks, or nothing. COMMITS is a JSON
 # list of the commits that correct made.
 outcomes_error() {
-  jq -rs --slurpfile issues "$2" --argjson commits "$3" --argjson levels "$CORRECT_LEVELS" "$JQ_LINE"'
+  jq -rs --slurpfile issues "$2" --argjson commits "$3" --argjson levels "$CORRECT_LEVELS" "$JQ_LINE$JQ_EXTERNAL"'
     if length != 1 or (.[0] | type) != "object" then "the file is not one JSON object" else .[0] |
     if (.fixes | type) != "array" or (.not_applied | type) != "array" then "fixes and not_applied are not both lists"
     elif any(.fixes[], .not_applied[]; type != "object" or (.issues | type) != "array" or (.issues | length) == 0) then "an entry names no issue"
     elif ([.fixes[].issues[], .not_applied[].issues[]] | sort) != ([$issues[0].issues[].id] | sort) then "an issue is not in exactly one entry"
-    elif any(.fixes[].issues[]; . as $id | any($issues[0].issues[]; .id == $id and .owner != "project" and .owner != "verification")) then "a local fix claims an external issue"
+    elif any(.fixes[].issues[]; . as $id | any($issues[0].issues[]; .id == $id and external)) then "a local fix claims an external issue"
     elif any(.not_applied[].issues[]; . as $id | any($issues[0].issues[]; .id == $id and .owner == "verification")) then "verification drift remains unresolved"
     elif any(.fixes[]; .level as $l | $levels | any(. == $l) | not) then "a fix has an unknown level"
     elif any(.fixes[]; .summary | line | not) then "a fix summary is not one line of 1 to 120 characters"
@@ -927,7 +974,7 @@ set_correct() {
   local commits err
   ran_once correct && return 0
   stage_start set correct || return 1
-  if jq -e 'all(.issues[]; .owner != "project" and .owner != "verification")' "$issues" >/dev/null; then
+  if jq -e "$JQ_EXTERNAL"'all(.issues[]; external)' "$issues" >/dev/null; then
     mark_passed set correct && stage_end set correct skipped; return
   fi
   mkdir -p "$dir" || return 1
@@ -1202,6 +1249,10 @@ pin_backend() {
       || die "cannot read the main commit of BACKEND_REPO $BACKEND_REPO"
   fi
   [ -n "$BACKEND_COMMIT" ] || return 0
+  # A spec-only change normally keeps proof valid, except when it changes the tested backend.
+  if [ "$(cat "$recorded" 2>/dev/null || true)" != "$BACKEND_COMMIT" ]; then
+    rm -f "$EVIDENCE/markers/set-verify" "$EVIDENCE/markers/set-proof" || die "cannot invalidate backend proof"
+  fi
   printf '%s\n' "$BACKEND_COMMIT" | atomic "$recorded" || die "cannot record the backend commit"
   export BACKEND_COMMIT
 }
@@ -1432,6 +1483,7 @@ cmd_status() {
 }
 
 case "${1:-}" in
+  _seat) shift; cmd_seat "$@" ;;
   approve) shift; cmd_approve "$@" ;;
   followups) shift; cmd_followups "$@" ;;
   run) shift; cmd_run "$@" ;;

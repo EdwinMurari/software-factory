@@ -27,6 +27,29 @@ export REAL_SLEEP; REAL_SLEEP="$(command -v sleep)"
 cat >"$T/bin/agent-fake" <<'X'
 #!/usr/bin/env bash
 cli=${0##*/}; dir=$PWD; out=
+if [ "$1" = app-server ]; then
+  read -r init
+  echo '{"id":1,"result":{}}'
+  read -r ready
+  read -r resume
+  sid=$(jq -er 'select(.method=="thread/resume" and .params.model != null) | .params.threadId' <<<"$resume") || exit 1
+  echo '{"id":2,"result":{"thread":{"id":"'"$sid"'"}}}'
+  read -r request
+  jq -e --arg id "$sid" '.method=="thread/compact/start" and .params.threadId==$id' <<<"$request" >/dev/null || exit 1
+  echo "$sid ${PWD##*/}" >>"$FAKE_STATE/checkpoints"
+  echo '{"id":3,"result":{}}'
+  [ -z "${NO_COMPACT:-}" ] || exit 0
+  echo '{"method":"item/completed","params":{"threadId":"'"$sid"'","item":{"type":"contextCompaction"}}}'
+  echo '{"method":"turn/completed","params":{"threadId":"'"$sid"'","turn":{"status":"completed"}}}'
+  exit 0
+fi
+if [ "$cli" = claude ] && [ "${!#}" = /compact ]; then
+  [ "$2" = --resume ] || exit 1
+  echo "$3 ${PWD##*/}" >>"$FAKE_STATE/checkpoints"
+  echo '{"type":"system","subtype":"compact_boundary","session_id":"'"$3"'"}'
+  echo '{"type":"result","session_id":"'"$3"'","is_error":false}'
+  exit 0
+fi
 echo "$cli $*" >>"$FAKE_STATE/cli.log"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -329,6 +352,7 @@ chmod +x "$T/bin/"*
 
 # setup [no-env|no-skill]: a main checkout with a ticket set and a fake verify skill.
 setup() {
+  rm -f "$T/checkpoints"
   rm -rf "$T/proj" "$T/work" "$T/cli.log" "$T/sessions.log" "$T/compact.log" "$T"/prompt-* "$T"/cnt-* "$T"/snap-* "$T"/seen-* "$T"/head-* "$T"/lens-started-* "$T/lens-release" "$T"/ticket-lens-started-* "$T/ticket-lens-release" "$T"/timeline-at-fix-* "$T/prove.log" "$T/status-at-prove" "$T/raced" "$T/full-test.log" "$T/interrogate.log" "$T/proof-seats" "$T/proof-fixed" "$T/retro.log" "$T/correct.log" "$T/limit.log" "$T/limit-count" "$T/limit-prompt" "$HOME/.codex"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
   git init -q -b main; git config user.email t@t; git config user.name t
   mkdir -p .scratch/feat/issues .claude/skills/v
@@ -395,10 +419,16 @@ check "unresolved verification drift prevents landing" '[ "$rc" -ne 0 ] && grep 
 setup; RETRO=outside run
 check "external findings need no correction session" '[ "$rc" -eq 0 ] && [ ! -d "$E/logs/set-correct" ] && [ "$("${F[@]}" followups "$T/proj" | wc -l)" = 2 ]'
 setup; PERF_RESULT="PERFORMANCE: measured fixture baseline 8ms candidate 6ms" run
+check "proof requires comparable evidence and keeps the full test run" '
+  grep -Fq "Rerun missing, changed or uncertain measurements" "$T/prompt-set-proof" &&
+  grep -Fq "test in full" "$T/prompt-set-proof" &&
+  grep -Fq "long bounded waits" "$T/prompt-01-build"
+'
 check "proof preserves measured evidence for the judge" '[ "$rc" -eq 0 ] && grep -q "baseline 8ms candidate 6ms" "$E/logs/set-proof.md" && grep -q "performance evidence" "$T/prompt-set-interrogate"'
 setup; PERF_RESULT="BLOCKED: missing representative workload" run
 check "a blocked measurement stops before judgment" '[ "$rc" -ne 0 ] && grep -q "missing representative workload" "$E/stage.json" && [ ! -e "$T/interrogate.log" ]'
 setup; NO_PERF=1 run
+check "incomplete proof keeps the builder context for recovery" '[ ! -e "$E/logs/set-proof.compact" ]'
 check "a missing performance decision records a failed proof and prevents landing" '
   [ "$rc" -ne 0 ] && [ "$(st 01)" = ready-for-agent ] &&
   jq -e ".set.stage == \"proof\" and .set.state == \"failed\" and (.set.reason | contains(\"performance\"))" "$E/stage.json" >/dev/null &&
@@ -439,6 +469,7 @@ setup
 echo 'AGENT_MEMORY_MAX="8G"' >>.factory.env
 echo base >shared.txt; git add -A; git commit -qm config
 REQUIRE_SCOPE=1 FAKE=conflict RV='feat-performance/claude-opus-5-5/1=FINDINGS' run
+check "a builder conflict resolution adds a checkpoint" 'grep -qx compacted "$E/logs/set-merge.compact"'
 check "the capped run lands after scoped worker, judge and seat launches" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
   [ "$(sort -u "$T/scoped-agents")" = "$(printf "%s\n" build fix interrogate lens merge proof retro seat)" ] &&
@@ -451,7 +482,7 @@ check "omitting the cap starts agents directly even if systemd-run exists" '
 rm "$T/bin/systemd-run"
 
 mkdir "$T/path-without-systemd"
-for utility in readlink wc head tr uuidgen awk bash cat cp date dirname flock git grep jq ls mkdir ps rm sed seq tail touch; do
+for utility in python3 readlink wc head tr uuidgen awk bash cat cp date dirname flock git grep jq ls mkdir ps rm sed seq tail touch; do
   ln -s "$(command -v "$utility")" "$T/path-without-systemd/$utility"
 done
 setup
@@ -750,6 +781,18 @@ check "each lens gets the specified skill and the full-set prompt" '
 '
 
 echo "== set fixes"
+setup; NO_COMPACT=1 run
+check "an unconfirmed checkpoint warns without repeating work or losing the builder" '
+  [ "$rc" -eq 0 ] && grep -q "compaction unconfirmed" "$T/run.log" &&
+  [ "$(cut -d" " -f1 "$T/checkpoints" | sort -u)" = "$(cat "$E/sessions/set")" ] &&
+  [ "$(wc -l <"$T/checkpoints")" -eq 3 ]
+'
+setup; BUILDER=claude:claude-opus-5-5:medium run
+check "Claude compacts the same builder after each build and proof" '
+  [ "$rc" -eq 0 ] && id="$(cat "$E/sessions/set")" &&
+  [ "$(cat "$T/checkpoints")" = "$(printf "%s 01\n%s 02\n%s set" "$id" "$id" "$id")" ] &&
+  grep -qx compacted "$E/logs/set-proof.compact"
+'
 setup; RV="feat-scope/$M/1=SAME feat-scope/$M/2=SAME" run
 check "a repeated report sends the previous evidence back for diagnosis" '
   [ "$rc" -eq 0 ] && grep -Fq "Compare $E/logs/set-lenses/000001/r1-code-review.md and the builder" "$T/prompt-set-fix"
@@ -776,8 +819,15 @@ check "builds and fixes use Poteto workers with approved scope" '
     grep -qF "Approved fixture" "$p" || exit 1
   done)
 '
-check "every builder session compacts at 200k tokens" '
-  [ "$(sort -u "$T/compact.log")" = 200000 ] && ! grep "^codex " "$T/cli.log" | grep -vq "model_auto_compact_token_limit=200000"
+check "Codex compacts each build, fix and proof once without compacting reviewers or clean merges" '
+  [ "$(cut -d" " -f1 "$T/checkpoints" | sort -u)" = "$(cat "$E/sessions/set")" ] &&
+  [ "$(wc -l <"$T/checkpoints")" -eq 5 ] &&
+  (for f in "$E/logs/"{01-build,02-build,set-proof} "$d/"{000001,000002}/fix; do
+    grep -qx compacted "$f.compact" || exit 1
+  done)
+'
+check "long stages have a 100k auto-compaction fallback" '
+  [ "$(sort -u "$T/compact.log")" = 100000 ] && ! grep "^codex " "$T/cli.log" | grep -vq "model_auto_compact_token_limit=100000"
 '
 check "fixes resume on the builder model by default" "[ \"\$(grep -c 'codex exec resume .* -m gpt-6.3-astra ' $T/cli.log)\" -ge 2 ]"
 
@@ -1080,6 +1130,7 @@ check "the retro prompt names the skill, every session of the set and the output
 '
 
 setup; RETRO=two CORRECT=fix run
+check "verified corrections compact before the next proof" 'grep -qx compacted "$E/logs/set-correct/correct.compact"'
 fix_commit="$(git -C "$T/proj" log --format=%H --grep="^Ban sleep in tests$" main)"
 passed="$(sed -n 1p "$T/head-feat-scope")"
 check "correct fixes the in-repo issue, and the fix lands with the set" '

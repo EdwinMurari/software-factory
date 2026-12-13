@@ -24,8 +24,8 @@ HEARTBEAT_SECS="${HEARTBEAT_SECS:-10}"
 VERIFY_BLOCKED_EXIT=75
 MEM_POLL_SECS="${MEM_POLL_SECS:-5}"
 MAX_ROUNDS=15
-# A builder session compacts its context at 200k tokens, so up to 15 fix rounds fit.
-export CLAUDE_CODE_AUTO_COMPACT_WINDOW="${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-200000}"
+# In-stage fallback for long tasks and missed checkpoints.
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW="${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-100000}"
 # The set runs these lenses on the full diff from main.
 LENS_SKILLS=(
   code-review
@@ -37,7 +37,8 @@ LENS_SKILLS=(
 declare -A TEMPLATES=()
 load_prompts() {
   local root name
-  root="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../prompts"
+  FACTORY_BIN="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+  root="$FACTORY_BIN/../prompts"
   for name in scope builder build fix repeated merge lens review delta recheck performance tests proof judge seat-codex seat-claude retro correct resume intent; do
     [ -s "$root/$name.md" ] || die "missing prompt $root/$name.md"
     TEMPLATES[$name]="$(<"$root/$name.md")"
@@ -172,7 +173,7 @@ agent_command() {
     claude) command_args=(claude -p --output-format stream-json --verbose --model "$model"
       ${effort:+--effort "$effort"} --dangerously-skip-permissions) ;;
     codex) command_args=(codex exec --dangerously-bypass-approvals-and-sandbox -m "$model"
-      -c model_auto_compact_token_limit=200000 ${effort:+-c "model_reasoning_effort=\"$effort\""}) ;;
+      -c model_auto_compact_token_limit=100000 ${effort:+-c "model_reasoning_effort=\"$effort\""}) ;;
     *) return 1 ;;
   esac
   command_args=("${AGENT_SCOPE[@]}" "${command_args[@]}")
@@ -320,6 +321,16 @@ settled() {
 }
 
 
+# Only a new builder turn adds context. A clean Git merge needs no second summary.
+checkpoint() {
+  local wt=$1 logp=$2 session
+  session="$(cat "$EVIDENCE/sessions/set")"
+  if ! (cd "$wt" && python3 "$FACTORY_BIN/compact.py" "$BUILDER" "$session" "${AGENT_SCOPE[@]}") \
+      >"$logp.compact" 2>&1 6>&- 7>&- 8>&-; then
+    log "builder compaction unconfirmed, continuing with automatic compaction ($logp.compact)"
+  fi
+}
+
 run_builder() {
   local id=$1 stage=$2 round=$3 wt=$4 logp=$5 who=$6 rc=0 last
   agent "$BUILDER" "$wt" "$logp" "$EVIDENCE/sessions/set" || rc=$?
@@ -341,6 +352,7 @@ write_step() {
   if [ "$round" -ne 0 ] && [ "$(git -C "$WORK/$id" rev-parse HEAD)" = "$before" ]; then
     fail "$id" "$stage" "fixer made no commit" "$logp.log" "$round"; return 1
   fi
+  if [ "$stage" = fix ]; then checkpoint "$WORK/$id" "$logp"; fi
 }
 
 # Both names include the set name, so two ticket sets never share a branch.
@@ -377,6 +389,7 @@ build() {
   stage_start "$id" build || return 1
   write_step "$id" build "$(render build ticket "$(rel_file "$id")")" || return 1
   [ "$(commits_ahead "$id")" -gt 0 ] || { fail "$id" build "no commits on $br" "$STEP_LOG.log"; return 1; }
+  checkpoint "$wt" "$STEP_LOG"
   mark_passed "$id" build && stage_end "$id" build || return 1
 }
 
@@ -568,6 +581,7 @@ merge_in() {
     && git -C "$wt" merge-base --is-ancestor "$src" HEAD \
     || { undo_merge "$before"; fail "$id" "$stage" "$src was not merged and committed" "$logp-git.log"; return 1; }
   settled "$id" "$stage" "$logp" 0 "$wt" || { undo_merge "$before"; return 1; }
+  if [ -f "$logp.md" ]; then checkpoint "$wt" "$logp"; fi
 }
 
 # merge_ticket ID: one ticket at a time merges into the integration branch. The ticket is then merged, not done.
@@ -768,6 +782,7 @@ set_proof() {
     if ! tail -n 1 "$STEP_LOG.md" | grep -Eq '^PERFORMANCE: (measured|unaffected) [^[:space:]]'; then
       fail set proof "missing performance evidence or applicability decision" "$STEP_LOG.md"; return 1
     fi
+    checkpoint "$WORK/set" "$STEP_LOG"
     mark_passed set verify || return 1
     if ! marker_passed set lenses; then
       stage_end set proof changed || return 1
@@ -931,6 +946,7 @@ set_correct() {
   [ -z "$err" ] || { undo_correct "$before"; fail set correct "$err in $out" "$out"; return 1; }
   jq -n --slurpfile i "$issues" --slurpfile o "$out" '{verification: $i[0].verification, issues: $i[0].issues, fixes: $o[0].fixes, not_applied: $o[0].not_applied}' \
     | atomic "$EVIDENCE/improvements.json" || return 1
+  checkpoint "$wt" "$logp"
   mark_passed set correct && rm -f "$(correct_before)" && stage_end set correct || return 1
   [ "$(git -C "$wt" rev-parse HEAD)" = "$before" ] || return 2
 }

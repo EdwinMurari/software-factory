@@ -20,7 +20,7 @@ Use a clean main checkout under `/srv/appdata/berry/projects` on Berry so the vi
 ln -sfn /srv/appdata/berry/projects/services/software-factory/bin/factory ~/.local/bin/factory
 ```
 
-Use Bash 5.1+, Git, flock, jq, uuidgen and tmux. Keep the prompts directory alongside the bin directory. Install the [role skills](#roles) including Poteto Mode, performance-optimization, maintain-verification-skill, retro, writing-for-agents and correct.
+Use Bash 5.1+, Git, flock, jq, uuidgen, Python 3 and tmux. Keep both files in bin and the prompts directory alongside it. Install the [role skills](#roles) including Poteto Mode, performance-optimization, maintain-verification-skill, retro, writing-for-agents and correct.
 
 ## 4. Configure the project
 
@@ -101,7 +101,7 @@ Rules for the loop:
 - The set fails after 15 rounds in one lens stage.
 - The round number is the folder number under `logs/set-lenses/`. It keeps counting across proofs and restarts.
 - A retry starts with a check of the last round. If that round has a missing report, all lenses review the whole diff again.
-- Reviewers always start fresh. The builder session keeps its context across rounds. It compacts at 200k tokens.
+- Reviewers start fresh. The same builder session compacts after each checked build, conflict resolution, fix, proof and correction. A clean ticket merge adds no conversation, so the build checkpoint covers it. Codex uses its app server and Claude uses `/compact`. Each request can consume quota. Check the stage’s `.compact` file for confirmation. On failure the runner warns and continues with automatic compaction, which defaults to 100k tokens during long stages.
 
 ### Stage 3: final proof and landing
 

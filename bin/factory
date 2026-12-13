@@ -17,7 +17,7 @@ set -euo pipefail
 WORK_ROOT="${WORK_ROOT:-$([ -d /srv/appdata/berry ] && echo /srv/appdata/berry/work || echo "$HOME/.local/share/factory/work")}"
 BUILDER="${BUILDER:-codex:gpt-6.3-astra:medium}"
 REVIEWER="${REVIEWER:-claude:claude-opus-5-5:medium}"
-DESIGN_REVIEWER="${DESIGN_REVIEWER:-claude:claude-opus-5-5:high}"
+DESIGN_REVIEWER="${DESIGN_REVIEWER:-claude:claude-opus-5-5:medium}"
 JUDGE="${JUDGE:-claude:claude-opus-5-5:medium}"
 HEARTBEAT_SECS="${HEARTBEAT_SECS:-10}"
 # A verify skill command exits with this code when its environment is not ready. Its last output line is the reason.

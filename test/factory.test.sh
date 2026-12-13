@@ -494,7 +494,7 @@ check "build evidence has the final message" "[ \"\$(cat $E/logs/01-build.md)\" 
 check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"proof\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
 check "the reviewer defaults to Claude Opus at medium effort" "grep -q 'claude.*--model claude-opus-5-5 --effort medium' $T/cli.log"
 check "the builder defaults to Codex Astra at medium effort" "grep -qF '$HOME/.agents/skills/tdd/SKILL.md' $T/prompt-01-build && grep -q 'codex.*-m gpt-6.3-astra.*model_reasoning_effort=\"medium\"' $T/cli.log"
-check "the design reviewer runs the code quality lens on Claude Opus at high effort" "grep -qF '$HOME/.claude/skills/thermo-nuclear-code-quality-review/SKILL.md' $T/prompt-feat-quality && grep -q 'claude.*--model claude-opus-5-5 --effort high' $T/cli.log && grep -qF 'thermo-nuclear-review/SKILL.md' $T/prompt-feat-defects"
+check "the design reviewer runs the code quality lens on Claude Opus at medium effort" "grep -qF '$HOME/.claude/skills/thermo-nuclear-code-quality-review/SKILL.md' $T/prompt-feat-quality && ! grep ^claude $T/cli.log | grep -vFq -- '--effort medium' && grep -qF 'thermo-nuclear-review/SKILL.md' $T/prompt-feat-defects"
 
 echo "== integration branch"
 setup; sed_in .scratch/feat/issues/02-u.md 's/Blocked by:\*\* 01/Blocked by:** None/'

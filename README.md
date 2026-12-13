@@ -131,7 +131,7 @@ Each role is `cli:model[:effort]`. To change a role, set its environment variabl
 | --- | --- | --- |
 | `BUILDER` | Builds, merge conflicts, proof, fixes after set reviews (with `poteto-mode`), `retro` and `correct` | `codex:gpt-6.3-astra:medium` |
 | `REVIEWER` | Four set lenses and the interrogate seats | `claude:claude-opus-5-5:medium` |
-| `DESIGN_REVIEWER` | The `thermo-nuclear-code-quality-review` lens | `claude:claude-opus-5-5:high` |
+| `DESIGN_REVIEWER` | The `thermo-nuclear-code-quality-review` lens | `claude:claude-opus-5-5:medium` |
 | `JUDGE` | The interrogate parent (needs `interrogate` and `arena`) | `claude:claude-opus-5-5:medium` |
 
-The reviewer uses medium effort. The design reviewer uses high effort. A Claude role reads its skills from `~/.claude/skills/<skill>/SKILL.md`.
+All roles default to medium effort. A Claude role reads its skills from `~/.claude/skills/<skill>/SKILL.md`.

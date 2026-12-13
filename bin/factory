@@ -375,7 +375,7 @@ build() {
     settled "$id" build "$EVIDENCE/logs/$id-build" 0 || return 1
   fi
   stage_start "$id" build || return 1
-  write_step "$id" build "$(render build tdd "$TDD_SKILL" ticket "$(rel_file "$id")")" || return 1
+  write_step "$id" build "$(render build ticket "$(rel_file "$id")")" || return 1
   [ "$(commits_ahead "$id")" -gt 0 ] || { fail "$id" build "no commits on $br" "$STEP_LOG.log"; return 1; }
   mark_passed "$id" build && stage_end "$id" build || return 1
 }
@@ -1154,7 +1154,6 @@ preflight() {
   INTERROGATE_SKILL="$(installed_skill_file "$judge_cli" interrogate)" || die "missing interrogate skill for $judge_cli on this host"
   ARENA_SKILL="$(installed_skill_file "$judge_cli" arena)" || die "missing arena skill used by interrogate for $judge_cli on this host"
   [ -f "${FIX_SKILL%/*}/worker.md" ] || die "missing Poteto worker.md"
-  TDD_SKILL="$(installed_skill_file "${BUILDER%%:*}" tdd)" || die "missing tdd skill"
   MAINTENANCE_SKILL="$(installed_skill_file "${BUILDER%%:*}" maintain-verification-skill)" || die "missing maintain-verification-skill"
   PERFORMANCE_SKILL="$(installed_skill_file "${BUILDER%%:*}" performance-optimization)" || die "missing performance-optimization"
   SCOPE="$(render scope brief "$(cat "$SETDIR/scope.md")")" || exit 1

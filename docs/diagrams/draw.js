@@ -80,7 +80,7 @@ ${parts.join('\n')}
   d.line([[20, 190], [1020, 190]], { strokeLineDash: [6, 8], roughness: 0.5, stroke: '#868e96' });
   d.text(30, 222, 'Factory (no human)', { size: 22, anchor: 'start', weight: 'bold' });
   const y2 = 300;
-  const g1 = d.box(30, y2, 215, 90, 'Build tickets\n(tdd, 1 worktree each)', C.blue, { size: 17 });
+  const g1 = d.box(30, y2, 215, 90, 'Build tickets\n(1 worktree each)', C.blue, { size: 17 });
   const g2 = d.box(290, y2, 215, 90, 'Review the set\n(5 lenses, fix loop)', C.violet, { size: 17 });
   const g3 = d.box(550, y2, 215, 90, 'Final proof\n(tests, verify, interrogate)', C.red, { size: 15 });
   const g4 = d.box(810, y2, 215, 90, 'Land on\nlocal main', C.green, { size: 18 });
@@ -105,7 +105,7 @@ ${parts.join('\n')}
     { x: 650, label: '03', note: 'ready' },
   ];
   for (const t of tickets) {
-    const bx = d.box(t.x, 70, 170, 80, `Ticket ${t.label}\nbuild with tdd`, C.blue, { size: 17 });
+    const bx = d.box(t.x, 70, 170, 80, `Ticket ${t.label}\nPoteto Mode`, C.blue, { size: 17 });
     d.arrow([[t.x + 20, yb - 8], [t.x + 20, bx.b + 8]], { label: 'branch', lx: t.x - 10, ly: 200, size: 14 });
     d.arrow([[bx.r - 20, bx.b + 8], [bx.r - 20, yb - 8]], { label: 'merge', lx: bx.r + 12, ly: 200, size: 14 });
     d.ellipse(bx.r - 20, yb, 22, 22, '', C.green);

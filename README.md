@@ -20,7 +20,7 @@ Use a clean main checkout under `/srv/appdata/berry/projects` on Berry so the vi
 ln -sfn /srv/appdata/berry/projects/services/software-factory/bin/factory ~/.local/bin/factory
 ```
 
-Use Bash 5.1+, Git, flock, jq, uuidgen and tmux. Keep the prompts directory alongside the bin directory. Install the [role skills](#roles) including Poteto Mode, tdd, performance-optimization, maintain-verification-skill, retro, writing-for-agents and correct.
+Use Bash 5.1+, Git, flock, jq, uuidgen and tmux. Keep the prompts directory alongside the bin directory. Install the [role skills](#roles) including Poteto Mode, performance-optimization, maintain-verification-skill, retro, writing-for-agents and correct.
 
 ## 4. Configure the project
 

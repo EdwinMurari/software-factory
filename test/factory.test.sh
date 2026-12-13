@@ -226,7 +226,7 @@ result="$(run_fake() {
   [ -z "${SLOW:-}" ] || for _ in $(seq 300); do [ -e "$FAKE_STATE/hbfailed" ] && break; sleep 0.1; done
   case "${FAKE:-}" in nocommit) echo noop; return 0 ;; dirty) echo x >stray; return 0 ;; crash) return 3 ;; esac
   case "$p" in
-  *"Implement the ticket"*|*"to build the ticket"*)
+  *"Implement the ticket"*)
     [ "${CRASH_TICKET:-}" != "${PWD##*/}" ] || exit 3
     if [ "${FAKE:-}" = partial ]; then
       touch partial && git add partial && git commit -qm Partial || exit 1
@@ -350,7 +350,7 @@ export FAKE_EVID="$T/proj/.scratch/feat/factory"
 export PATH="$T/bin:$PATH" WORK_ROOT="$T/work" FACTORY_HOST_DIR="$T" FAKE_STATE="$T" FAKE_MAIN="$T/proj" HEARTBEAT_SECS=1
 export HOME="$T/home"
 unset CODEX_HOME BUILDER FIXER REVIEWER DESIGN_REVIEWER JUDGE IMPLEMENTER REVIEWERS MERGER MEM_POLL_SECS
-for skill in tdd maintain-verification-skill code-review thermo-nuclear-review thermo-nuclear-code-quality-review performance-optimization principle-test-behavior-not-implementation interrogate arena poteto-mode retro correct writing-for-agents; do
+for skill in maintain-verification-skill code-review thermo-nuclear-review thermo-nuclear-code-quality-review performance-optimization principle-test-behavior-not-implementation interrogate arena poteto-mode retro correct writing-for-agents; do
   for skilldir in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
     mkdir -p "$skilldir/$skill"
     touch "$skilldir/$skill/worker.md"
@@ -493,7 +493,7 @@ check "snapshot holds no done or set entry" "[ \"\$(jq -r 'keys | length' $E/sta
 check "build evidence has the final message" "[ \"\$(cat $E/logs/01-build.md)\" = ok ]"
 check "timeline has stage events" "jq -s -e 'map(.stage) | index(\"build\") != null and index(\"proof\") != null and index(\"land\") != null' $E/timeline.jsonl >/dev/null"
 check "the reviewer defaults to Claude Opus at medium effort" "grep -q 'claude.*--model claude-opus-5-5 --effort medium' $T/cli.log"
-check "the builder defaults to Codex Astra at medium effort" "grep -qF '$HOME/.agents/skills/tdd/SKILL.md' $T/prompt-01-build && grep -q 'codex.*-m gpt-6.3-astra.*model_reasoning_effort=\"medium\"' $T/cli.log"
+check "the builder defaults to Codex Astra at medium effort" "grep -q 'codex.*-m gpt-6.3-astra.*model_reasoning_effort=\"medium\"' $T/cli.log"
 check "the design reviewer runs the code quality lens on Claude Opus at medium effort" "grep -qF '$HOME/.claude/skills/thermo-nuclear-code-quality-review/SKILL.md' $T/prompt-feat-quality && ! grep ^claude $T/cli.log | grep -vFq -- '--effort medium' && grep -qF 'thermo-nuclear-review/SKILL.md' $T/prompt-feat-defects"
 
 echo "== integration branch"
@@ -772,6 +772,7 @@ check "builds and fixes use Poteto workers with approved scope" '
   (for p in "$T/prompt-set-fix" "$T/prompt-01-build"; do
     grep -qF "$HOME/.agents/skills/poteto-mode/worker.md" "$p" &&
     grep -qF "$HOME/.agents/skills/poteto-mode/SKILL.md" "$p" &&
+    ! grep -qi "tdd" "$p" &&
     grep -qF "Approved fixture" "$p" || exit 1
   done)
 '

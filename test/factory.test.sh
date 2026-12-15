@@ -1022,7 +1022,6 @@ check "the proof worker tests before the judge receives the two-worker foregroun
 setup; INTERROGATE=findings run
 check "a kept finding reaches the fixer directly and its report lands with the clean report" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
-  grep -qF "Review your diff against each finding" "$T/prompt-set-fix" &&
   grep -qFx "Fix every required finding in $E/logs/set-proof/000001/interrogate.md." "$T/prompt-set-fix" &&
   [ "$(cat "$T/proj/proof-output.txt")" = fixed ] &&
   grep -qFx "Verified defect: missing output." "$T/proj/$S/interrogate/000001.md" &&

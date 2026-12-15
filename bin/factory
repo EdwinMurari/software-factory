@@ -803,19 +803,23 @@ clean_proof_seats() {
 # The judge prepares the prompts. Both seats use the normal agent runner so
 # quota recovery, memory limits and transcript collection work during proof.
 cmd_seat() {
-  [ "$#" -eq 6 ] && [[ "$6" =~ ^[12]$ ]] || die "invalid proof seat"
-  local MAIN=$1 EVIDENCE=${2%/logs/set-proof/*} wt="$3/seat-$6" prefix="$2/seats/seat-$6"
+  # Judges already running at upgrade time pass one role for both seats.
+  if [ "$#" -eq 6 ]; then set -- "$1" "$2" "$3" "$5" "$4" "$4" "$6"; fi
+  [ "$#" -eq 7 ] && [[ "$7" =~ ^[12]$ ]] || die "invalid proof seat"
+  local MAIN=$1 EVIDENCE=${2%/logs/set-proof/*} wt="$3/seat-$7" prefix="$2/seats/seat-$7"
+  local role=$5
+  if [ "$7" = 2 ]; then role=$6; fi
   local FEATURE=${EVIDENCE%/factory}
   FEATURE=${FEATURE##*/}
   load_prompts
   LIMIT_RESUME=${TEMPLATES[resume]}
   configure_agent_scope
-  [ -s "$prefix.prompt.md" ] || die "missing prompt for seat $6"
-  [ ! -e "$prefix.log" ] || die "seat $6 already started"
-  git -C "$MAIN" worktree add -q --detach "$wt" "$5" || die "cannot create worktree for seat $6"
-  agent "$4" "$wt" "$prefix" <"$prefix.prompt.md" || die "seat $6 failed"
-  [ -s "$prefix.md" ] && worktree_unchanged "$wt" "$5" "" || die "missing report or changed worktree for seat $6"
-  printf '%s\n' "$5" | atomic "$prefix.passed"
+  [ -s "$prefix.prompt.md" ] || die "missing prompt for seat $7"
+  [ ! -e "$prefix.log" ] || die "seat $7 already started"
+  git -C "$MAIN" worktree add -q --detach "$wt" "$4" || die "cannot create worktree for seat $7"
+  agent "$role" "$wt" "$prefix" <"$prefix.prompt.md" || die "seat $7 failed"
+  [ -s "$prefix.md" ] && worktree_unchanged "$wt" "$4" "" || die "missing report or changed worktree for seat $7"
+  printf '%s\n' "$4" | atomic "$prefix.passed"
 }
 
 # Return 2 when a proof commit needs a new lens round.
@@ -844,7 +848,7 @@ set_proof() {
   mkdir -p "$seats" "$dir/seats" || return 1
   report="$dir/report.md"
   head="$(git -C "$WORK/set" rev-parse HEAD)" || return 1
-  printf -v seat_command '%q ' bash "$FACTORY_BIN/factory" _seat "$MAIN" "$dir" "$seats" "$REVIEWER" "$head"
+  printf -v seat_command '%q ' bash "$FACTORY_BIN/factory" _seat "$MAIN" "$dir" "$seats" "$head" "$REVIEWER" "$BUILDER"
   prompt="$(render judge interrogate "$INTERROGATE_SKILL" arena "$ARENA_SKILL" command "$seat_command" seats "$seats" dir "$dir" report "$report" scope "$SCOPE$(correct_intent)")" || return 1
   read_step set proof "$JUDGE" "$dir/judge" 0 <<<"$prompt" || rc=$?
   [ "$rc" -ne 1 ] || return 1

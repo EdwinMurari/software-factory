@@ -99,6 +99,7 @@ if [ "$cli" = claude ] && [ -n "${FAKE_LIMIT:-}" ] && [ "${PWD##*/}" = "${LIMIT_
   fi
 fi
 if [ "${FAKE_SEAT:-}" = 1 ]; then
+  echo "$cli $model" >"$FAKE_STATE/model-${dir##*/}"
   [ "$p" = "Review this seat" ] && [ "$(git -C "$dir" rev-parse --show-toplevel)" = "$dir" ] || exit 1
   if [ "$cli" = codex ]; then printf 'seat report\n' >"$out"; else echo '{"type":"result","result":"seat report"}'; fi
   [ "${REQUIRE_SCOPE:-}" != 1 ] || printf 'seat\n' >>"$FAKE_STATE/scoped-agents"
@@ -343,7 +344,7 @@ chmod +x "$T/bin/"*
 
 # setup [no-env|no-skill]: a main checkout with a ticket set and a fake verify skill.
 setup() {
-  rm -f "$T/checkpoints"
+  rm -f "$T/checkpoints" "$T"/model-seat-*
   rm -rf "$T/proj" "$T/work" "$T/cli.log" "$T/sessions.log" "$T/compact.log" "$T"/prompt-* "$T"/cnt-* "$T"/snap-* "$T"/seen-* "$T"/head-* "$T"/lens-started-* "$T/lens-release" "$T"/ticket-lens-started-* "$T/ticket-lens-release" "$T"/timeline-at-fix-* "$T/prove.log" "$T/status-at-prove" "$T/raced" "$T/full-test.log" "$T/interrogate.log" "$T/proof-seats" "$T/proof-fixed" "$T/retro.log" "$T/correct.log" "$T/limit.log" "$T/limit-count" "$T/limit-prompt" "$HOME/.codex"; mkdir -p "$T/proj"; cd "$T/proj" || exit 1
   git init -q -b main; git config user.email t@t; git config user.name t
   mkdir -p .scratch/feat/issues .claude/skills/v
@@ -993,6 +994,11 @@ unset FAKE
 
 echo "== final proof"
 setup; run
+check "Opus and Astra interrogate in separate sessions" '
+  [ "$(cat "$T/model-seat-1")" = "claude claude-opus-5-5" ] &&
+  [ "$(cat "$T/model-seat-2")" = "codex gpt-6.3-astra" ] &&
+  grep -q "^codex exec .*seat-2.md" "$T/cli.log" && ! grep -q "^codex exec resume .*seat-2.md" "$T/cli.log"
+'
 check "a clean proof lands the judge's report verbatim with the ticket status" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
   report="$(git -C "$T/proj" diff-tree --no-commit-id --name-only -r main -- "$S/interrogate/")" &&
@@ -1016,6 +1022,7 @@ check "the proof worker tests before the judge receives the two-worker foregroun
 setup; INTERROGATE=findings run
 check "a kept finding reaches the fixer directly and its report lands with the clean report" '
   [ "$rc" -eq 0 ] && [ "$(st 01)" = done ] &&
+  grep -qF "Review your diff against each finding" "$T/prompt-set-fix" &&
   grep -qFx "Fix every required finding in $E/logs/set-proof/000001/interrogate.md." "$T/prompt-set-fix" &&
   [ "$(cat "$T/proj/proof-output.txt")" = fixed ] &&
   grep -qFx "Verified defect: missing output." "$T/proj/$S/interrogate/000001.md" &&
@@ -1134,11 +1141,12 @@ check "a Codex agent gets a .sessions file with its rollout and its subagents, a
   [ ! -e "$E/logs/01-build.sessions" ]
 '
 seats_dir="$E/logs/set-proof/000001/seats"
-check "each interrogate seat keeps its prompt, log, report and sessions after the proof removes its worktree" '
+check "each interrogate seat keeps its prompt, log, report and any Codex sessions after the proof removes its worktree" '
   (for name in "seat-1" "seat-2"; do
-    [ -f "$seats_dir/$name.prompt.md" ] && [ -f "$seats_dir/$name.log" ] && grep -qx "seat report" "$seats_dir/$name.md" &&
-      [ "$(wc -l <"$seats_dir/$name.sessions")" -eq 3 ] || exit 1
+    [ -f "$seats_dir/$name.prompt.md" ] && [ -f "$seats_dir/$name.log" ] && grep -qx "seat report" "$seats_dir/$name.md" || exit 1
   done) &&
+  [ "$(wc -l <"$seats_dir/seat-1.sessions")" -eq 3 ] && [ ! -e "$seats_dir/seat-2.sessions" ] &&
+  [ "$(cat "$T/model-seat-2")" = "claude builder-test" ] &&
   [ ! -e "$T/work/proj/feat/seats" ] && [ -f "$E/logs/set-proof/000002/seats/seat-1.log" ]
 '
 check "a second proof keeps the verify log of the first" '[ -f "$E/logs/set-proof.log" ] && [ -f "$E/logs/set-proof-2.log" ]'
